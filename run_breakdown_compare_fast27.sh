@@ -20,7 +20,7 @@
 
 # -- Builds (edit the folders if yours are different) -------------------------
 DIR_fast27=/mydata/cassandra_fast27
-DIR_current=/mydata/cassandra_current
+DIR_current=/mydata/cassandra
 SHA_fast27=805a255cc0bdaea4ff1a3ed40f181c90d53ee86d
 SHA_current=29c91b86e5cf5869ed60b46e953f958023015d67
 

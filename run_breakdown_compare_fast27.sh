@@ -7,7 +7,9 @@
 #   current    = branch mycassandra (29c91b86e5, with the changes)
 #
 # Per build (one run): wipe that build's data -> load -> settle -> 32GB cgroup
-#   restart -> warmup -> 50/50 workload with compaction ON -> settle -> summary.
+#   restart -> warmup -> 50/50 workload with compaction ON -> settle -> summary
+#   -> stop Cassandra, save system.log, delete that build's data/ and logs/.
+#   If a run fails, data/ and logs/ are kept so you can check what happened.
 #
 # Run from the YCSB folder:
 #   ./run_breakdown_compare_fast27.sh                     real run
@@ -203,6 +205,7 @@ check() {
     dirty=$(git -C "$dir" status --porcelain --untracked-files=no -- src 2>&1)
     [ -z "$dirty" ] || fail "$dir has local changes under src/ (or git failed): $dirty"
     [ -L "$dir/data" ] && fail "$dir/data is a symlink; each build needs its own data folder"
+    [ -L "$dir/logs" ] && fail "$dir/logs is a symlink; each build needs its own logs folder"
     grep -nE '^(data_file_directories|local_system_data_file_directory|commitlog_directory|saved_caches_directory|hints_directory|cdc_raw_directory):' "$dir/conf/cassandra.yaml" \
         && fail "$dir/conf/cassandra.yaml sets the paths above, so the builds could share data"
 }
@@ -289,13 +292,37 @@ fresh_start() {
         remote $node "rm -rf ${CASS_DIR}/data/ && test ! -e ${CASS_DIR}/data" || die "could not wipe data on node${node}"
     done
     for node in "${BD_NODES[@]}"; do
-        remote $node "cd ${CASS_DIR} && bin/cassandra > /dev/null 2>&1"
+        remote $node "cd ${CASS_DIR} && mkdir -p logs && bin/cassandra > /dev/null 2>&1"
         wait_un $node
     done
     wait_cluster_ready
     check_running_build
     echo "  Creating table via /mydata/${CREATE_TABLE_BIN}..."
     /mydata/${CREATE_TABLE_BIN} || die "create table failed"
+}
+
+# After a build finishes: save every system.log, then delete data/ and logs/.
+# Call only after stop_cluster. If a log can't be saved, that node keeps logs/.
+cleanup_build() {
+    local node log dirs d unsaved=" "
+    mkdir -p "${OUT_DIR}/logs"
+    echo "=== Saving system.log, then deleting data/ and logs/ in ${CASS_DIR} on all nodes ==="
+    for node in "${BD_NODES[@]}"; do
+        log="${OUT_DIR}/logs/node${node}_system.log.gz"
+        if ! remote $node "gzip -c ${CASS_DIR}/logs/system.log" > "$log"; then
+            rm -f "$log"
+            unsaved="${unsaved}${node} "
+            echo "  WARNING: could not save system.log from node${node}; keeping its logs/" | tee -a "${OUT_DIR}/run.log"
+        fi
+    done
+    for node in "${BD_NODES[@]}"; do
+        dirs="${CASS_DIR}/data"
+        [[ "$unsaved" == *" ${node} "* ]] || dirs="${dirs} ${CASS_DIR}/logs"
+        for d in $dirs; do
+            remote $node "rm -rf ${d}/ && test ! -e ${d}" || die "could not delete ${d} on node${node}"
+        done
+        echo "  node${node} cleaned: ${dirs}"
+    done
 }
 
 # Same order as the base script: one node at a time, page cache evicted.
@@ -307,7 +334,7 @@ restart_in_cgroup() {
         local all=("${BD_NODES[@]}")
         BD_NODES=($node); stop_cluster; BD_NODES=("${all[@]}")
         remote $node "cd ${CASS_DIR} && \
-            echo ${mem_bytes} | sudo tee ${CGROUP}/memory.max > /dev/null && \
+            mkdir -p logs && echo ${mem_bytes} | sudo tee ${CGROUP}/memory.max > /dev/null && \
             echo \$\$ | sudo tee ${CGROUP}/cgroup.procs > /dev/null && \
             vmtouch -e data/ > /dev/null 2>&1 && \
             bin/cassandra > /dev/null 2>&1"
@@ -467,6 +494,7 @@ run_build() {
     # 4) Summary
     analyze summarize "$OUT_DIR" "$BUILD" "$MEASURE_OPS" "${BD_NODES[*]/#/node}" || die "summary failed"
     stop_cluster
+    cleanup_build
     echo ">>> ${BUILD} done: ${OUT_DIR}/"
 }
 
@@ -502,7 +530,7 @@ preflight
 
 echo ""
 echo "This STOPS all Cassandra processes on nodes ${BD_NODES[*]} and DELETES:"
-for b in "${BUILDS[@]}"; do v="DIR_${b}"; echo "  ${!v}/data"; done
+for b in "${BUILDS[@]}"; do v="DIR_${b}"; echo "  ${!v}/data (before and after its run)"; echo "  ${!v}/logs (after its run)"; done
 read -r -p "Continue? (yes/no): " ok
 [ "$ok" = "yes" ] || { echo "Aborted. Nothing was changed."; exit 1; }
 

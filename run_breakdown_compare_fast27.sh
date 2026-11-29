@@ -3,7 +3,7 @@
 # run_breakdown_compare_fast27.sh
 #
 # Based on run_breakdown_cachemiss.sh. Compares two LEAST (EC) builds:
-#   experiment = branch experiment  (805a255cc0, before the changes)
+#   fast27 = branch fast27  (805a255cc0, before the changes)
 #   current    = branch mycassandra (29c91b86e5, with the changes)
 #
 # Per build (one run): wipe that build's data -> load -> settle -> 32GB cgroup
@@ -12,16 +12,16 @@
 # Run from the YCSB folder:
 #   ./run_breakdown_compare_fast27.sh                     real run
 #   ./run_breakdown_compare_fast27.sh --test              tiny run to check the setup
-#   ./run_breakdown_compare_fast27.sh --compare EXP CUR   compare two result folders
+#   ./run_breakdown_compare_fast27.sh --compare FAST27 CUR compare two result folders
 #
 # Both builds must already be built in the folders below on EVERY node,
 # with identical config files. Only one build runs at a time.
 # =============================================================================
 
 # -- Builds (edit the folders if yours are different) -------------------------
-DIR_experiment=/mydata/cassandra_experiment
+DIR_fast27=/mydata/cassandra_fast27
 DIR_current=/mydata/cassandra_current
-SHA_experiment=805a255cc0bdaea4ff1a3ed40f181c90d53ee86d
+SHA_fast27=805a255cc0bdaea4ff1a3ed40f181c90d53ee86d
 SHA_current=29c91b86e5cf5869ed60b46e953f958023015d67
 
 # -- Config (same values as run_breakdown_cachemiss.sh) -----------------------
@@ -149,15 +149,15 @@ def summarize(outdir, build, expected_ops, nodes):
 
 def compare(exp_dir, cur_dir, outfile=None):
     e, c = (json.load(open(os.path.join(x, "summary.json"))) for x in (exp_dir, cur_dir))
-    if (e["build"], c["build"]) != ("experiment", "current"):
-        sys.exit("ERROR: give the experiment folder first, then the current folder")
+    if (e["build"], c["build"]) != ("fast27", "current"):
+        sys.exit("ERROR: give the fast27 folder first, then the current folder")
     s = [open(os.path.join(x, "settings.txt")).read() for x in (exp_dir, cur_dir)]
     if s[0] != s[1]:
         sys.exit("ERROR: the two runs used different settings (see settings.txt in each folder)")
     em, cm = e["metrics"], c["metrics"]
     fmt = lambda x: "n/a" if x is None else f"{x:,.3f}" if isinstance(x, float) else f"{x:,}"
-    lines = ["=== experiment vs current (change = current relative to experiment) ===",
-             f"{'Metric':36s} {'experiment':>16s} {'current':>16s} {'change':>9s}"]
+    lines = ["=== fast27 vs current (change = current relative to fast27) ===",
+             f"{'Metric':36s} {'fast27':>16s} {'current':>16s} {'change':>9s}"]
     for k in list(em) + [k for k in cm if k not in em]:
         x, y = em.get(k), cm.get(k)
         ch = f"{(y - x) / x * 100:+.1f}%" if x and y is not None else "n/a"
@@ -189,7 +189,7 @@ preflight() {
     for node in "${BD_NODES[@]}"; do
         echo "node${node}:"
         ssh ${SSH_USER}@10.10.1.${node} bash -s -- \
-            "$DIR_experiment" "$SHA_experiment" "$DIR_current" "$SHA_current" \
+            "$DIR_fast27" "$SHA_fast27" "$DIR_current" "$SHA_current" \
             "$CGROUP" "$DATA_DEV" $CONF_FILES << 'EOF' || bad=1
 d1=$1; s1=$2; d2=$3; s2=$4; cgroup=$5; dev=$6; shift 6
 rc=0
@@ -475,7 +475,7 @@ run_build() {
 # =============================================================================
 case "${1:-}" in
     --compare)
-        [ $# -eq 3 ] || die "usage: $0 --compare EXPERIMENT_DIR CURRENT_DIR"
+        [ $# -eq 3 ] || die "usage: $0 --compare FAST27_DIR CURRENT_DIR"
         analyze compare "$2" "$3"; exit $? ;;
     --test)
         RECORD_COUNT=10000; MEASURE_OPS=2000; MIN_WARMUP_OPS=2000
@@ -488,11 +488,11 @@ esac
 [ -x "$YCSB_DIR" ] && [ -f commonworkload ] || die "run this from the YCSB folder"
 [ -x "/mydata/${CREATE_TABLE_BIN}" ] || die "/mydata/${CREATE_TABLE_BIN} missing"
 
-read -r -p "Which build? (experiment/current/both): " CHOICE
+read -r -p "Which build? (fast27/current/both): " CHOICE
 case "$CHOICE" in
-    experiment|current) BUILDS=("$CHOICE") ;;
-    both)               BUILDS=(experiment current) ;;
-    *) die "choose experiment, current or both" ;;
+    fast27|current) BUILDS=("$CHOICE") ;;
+    both)               BUILDS=(fast27 current) ;;
+    *) die "choose fast27, current or both" ;;
 esac
 read -r -p "Write (load) threads: " WTHREADS
 read -r -p "Run threads (measure): " THREADS
@@ -510,6 +510,6 @@ RUN_TS=$(date +%Y%m%d_%H%M%S)
 for b in "${BUILDS[@]}"; do run_build "$b"; done
 
 if [ "$CHOICE" = "both" ]; then
-    analyze compare "${RESULT_PREFIX}_experiment_${RUN_TS}" "${RESULT_PREFIX}_current_${RUN_TS}" \
+    analyze compare "${RESULT_PREFIX}_fast27_${RUN_TS}" "${RESULT_PREFIX}_current_${RUN_TS}" \
         "${RESULT_PREFIX}_comparison_${RUN_TS}.txt" || die "comparison failed"
 fi

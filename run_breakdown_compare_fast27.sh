@@ -29,7 +29,7 @@ SHA_current=29c91b86e5cf5869ed60b46e953f958023015d67
 # -- Config (same values as run_breakdown_cachemiss.sh) -----------------------
 YCSB_DIR=bin/ycsb.sh
 DB=cassandra-cql
-MEASURE_OPS=5000000
+MEASURE_OPS=10000000
 FIELD_LENGTH=10000
 RECORD_COUNT=7000000
 CACHE_SIZE="32GB"

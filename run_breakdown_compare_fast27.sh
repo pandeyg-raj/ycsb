@@ -197,12 +197,20 @@ preflight() {
             "$DIR_fast27" "$SHA_fast27" "$DIR_current" "$SHA_current" \
             "$CGROUP" "$DATA_DEV" $CONF_FILES << 'EOF' || bad=1
 d1=$1; s1=$2; d2=$3; s2=$4; cgroup=$5; dev=$6; shift 6
+rsjar=JavaReedSolomon.jar
 rc=0
 fail() { echo "  PROBLEM: $*"; rc=1; }
 check() {
     local dir=$1 sha=$2 head dirty
     [ -x "$dir/bin/cassandra" ] || { fail "$dir/bin/cassandra not found"; return; }
     ls "$dir"/build/apache-cassandra*.jar > /dev/null 2>&1 || fail "$dir is not built (no jar in build/)"
+    # bin/cassandra loads lib/*.jar only. Without this jar every EC encode fails,
+    # but Cassandra still runs and serves full values.
+    if [ ! -f "$dir/lib/$rsjar" ]; then
+        fail "$dir/lib/$rsjar is missing (fix: cp $dir/$rsjar $dir/lib/)"
+    elif ! cmp -s "$dir/$rsjar" "$dir/lib/$rsjar"; then
+        fail "$dir/lib/$rsjar does not match $dir/$rsjar"
+    fi
     head=$(git -C "$dir" rev-parse HEAD 2>&1)
     [ "$head" = "$sha" ] || fail "$dir is at '$head', expected $sha"
     dirty=$(git -C "$dir" status --porcelain --untracked-files=no -- src 2>&1)

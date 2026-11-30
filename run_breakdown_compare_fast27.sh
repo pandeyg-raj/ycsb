@@ -38,7 +38,7 @@ REQUEST_DIST="uniform"
 READ_PROP=0.5
 UPDATE_PROP=0.5
 MIN_WARMUP_OPS=1000000
-SETTLE_SECS=120            # extra wait after every node sees all nodes UN
+SETTLE_SECS=60            # extra wait after every node sees all nodes UN
 
 BD_NODES=(2 3 4 5 6)
 SSH_USER=rzp5412

@@ -11,6 +11,13 @@
 #   -> stop Cassandra, save system.log, delete that build's data/ and logs/.
 #   If a run fails, data/ and logs/ are kept so you can check what happened.
 #
+# "both" does two full runs with the order swapped:
+#   run1 = fast27 then current, run2 = current then fast27.
+#   Before each run, Cassandra is stopped and data/ and logs/ of BOTH builds
+#   are deleted on every node. Result folders are never deleted.
+#   Results: result_compare_fast27_TIME/{run1,run2}/{fast27,current}/,
+#   comparison.txt in each run folder, and combined.txt for both runs.
+#
 # Run from the YCSB folder:
 #   ./run_breakdown_compare_fast27.sh                     real run
 #   ./run_breakdown_compare_fast27.sh --test              tiny run to check the setup
@@ -173,7 +180,45 @@ def compare(exp_dir, cur_dir, outfile=None):
         open(outfile, "w").write(text)
     print(text)
 
-{"summarize": summarize, "compare": compare}[sys.argv[1]](*sys.argv[2:])
+def combine(base):
+    runs, settings, notes = [], set(), []
+    for r in ("run1", "run2"):
+        run = {}
+        for b in ("fast27", "current"):
+            d = os.path.join(base, r, b)
+            j = json.load(open(os.path.join(d, "summary.json")))
+            if j["build"] != b:
+                sys.exit(f"ERROR: {d} has results for {j['build']}")
+            settings.add(open(os.path.join(d, "settings.txt")).read())
+            notes += [f"WARNING ({r} {b}): {p}" for p in j["problems"]]
+            run[b] = j["metrics"]
+        runs.append(run)
+    if len(settings) != 1:
+        sys.exit("ERROR: the runs used different settings")
+    pct = lambda x, y: f"{(y - x) / x * 100:+.1f}%" if x else "n/a"
+    heads = ("fast27 r1", "fast27 r2", "current r1", "current r2", "change r1", "change r2", "change avg")
+    lines = ["=== Both runs (change = current relative to fast27) ===",
+             "run1 = fast27 first, run2 = current first",
+             f"{'Metric':36s}" + "".join(f"{h:>16s}" for h in heads)]
+    keys = []
+    for run in runs:
+        for b in ("fast27", "current"):
+            keys += [k for k in run[b] if k not in keys]
+    for k in keys:
+        f = [run["fast27"].get(k) for run in runs]
+        c = [run["current"].get(k) for run in runs]
+        if None in f + c:
+            lines.append(f"{k:36s}  missing in at least one result")
+            continue
+        lines.append(f"{k:36s}" + "".join(f"{v:>16,.3f}" for v in f + c)
+                     + "".join(f"{pct(x, y):>16s}" for x, y in zip(f, c)) + f"{pct(sum(f), sum(c)):>16s}")
+    lines.append("change avg compares the average of the two runs. For p50/p95/p99 it is an")
+    lines.append("average of percentiles, not the percentile of all operations together.")
+    text = "\n".join(lines + notes) + "\n"
+    open(os.path.join(base, "combined.txt"), "w").write(text)
+    print(text)
+
+{"summarize": summarize, "compare": compare, "combine": combine}[sys.argv[1]](*sys.argv[2:])
 PYEOF
 }
 
@@ -336,6 +381,20 @@ cleanup_build() {
     done
 }
 
+# Before each "both" run: stop Cassandra, then delete data/ and logs/ of both
+# builds on every node, so run1 and run2 start the same way.
+clean_all() {
+    local node d
+    stop_cluster
+    echo "=== Deleting data/ and logs/ of both builds on all nodes ==="
+    for node in "${BD_NODES[@]}"; do
+        for d in "$DIR_fast27/data" "$DIR_fast27/logs" "$DIR_current/data" "$DIR_current/logs"; do
+            remote $node "rm -rf ${d}/ && test ! -e ${d}" || die "could not delete ${d} on node${node}"
+        done
+        echo "  node${node} clean"
+    done
+}
+
 # Same order as the base script: one node at a time, page cache evicted.
 restart_in_cgroup() {
     local cache_gb="${CACHE_SIZE//GB/}" node
@@ -416,10 +475,10 @@ save_configs() {
 # =============================================================================
 run_build() {
     BUILD=$1
+    OUT_DIR=$2
     local dir_var="DIR_${BUILD}" sha_var="SHA_${BUILD}" node
     CASS_DIR="${!dir_var}"
     EXPECTED_SHA="${!sha_var}"
-    OUT_DIR="${RESULT_PREFIX}_${BUILD}_${RUN_TS}"
     mkdir "$OUT_DIR" || die "result folder ${OUT_DIR} already exists"
     local LOG="${OUT_DIR}/run.log"
     echo "records=${RECORD_COUNT} field=${FIELD_LENGTH} ops=${MEASURE_OPS} read=${READ_PROP} update=${UPDATE_PROP} dist=${REQUEST_DIST} cache=${CACHE_SIZE} compression=${COMPRESSION} load_threads=${WTHREADS} run_threads=${THREADS} cl=QUORUM compaction=on" \
@@ -527,7 +586,7 @@ esac
 [ -x "$YCSB_DIR" ] && [ -f commonworkload ] || die "run this from the YCSB folder"
 [ -x "/mydata/${CREATE_TABLE_BIN}" ] || die "/mydata/${CREATE_TABLE_BIN} missing"
 
-read -r -p "Which build? (fast27/current/both): " CHOICE
+read -r -p "Which build? (fast27/current/both, both = 2 runs with the order swapped): " CHOICE
 case "$CHOICE" in
     fast27|current) BUILDS=("$CHOICE") ;;
     both)               BUILDS=(fast27 current) ;;
@@ -541,14 +600,33 @@ preflight
 
 echo ""
 echo "This STOPS all Cassandra processes on ${BD_NODES[*]/#/node} and DELETES:"
-for b in "${BUILDS[@]}"; do v="DIR_${b}"; echo "  ${!v}/data (before and after its run)"; echo "  ${!v}/logs (after its run)"; done
+if [ "$CHOICE" = "both" ]; then WHEN="before each run and after each build"; LOGS_WHEN="$WHEN"
+else WHEN="before and after its run"; LOGS_WHEN="after its run"; fi
+for b in "${BUILDS[@]}"; do v="DIR_${b}"; echo "  ${!v}/data (${WHEN})"; echo "  ${!v}/logs (${LOGS_WHEN})"; done
+[ "$CHOICE" = "both" ] && echo "Run 1: fast27 then current.  Run 2: current then fast27.  Results are kept."
 read -r -p "Continue? (yes/no): " ok
 [ "$ok" = "yes" ] || { echo "Aborted. Nothing was changed."; exit 1; }
 
 RUN_TS=$(date +%Y%m%d_%H%M%S)
-for b in "${BUILDS[@]}"; do run_build "$b"; done
-
-if [ "$CHOICE" = "both" ]; then
-    analyze compare "${RESULT_PREFIX}_fast27_${RUN_TS}" "${RESULT_PREFIX}_current_${RUN_TS}" \
-        "${RESULT_PREFIX}_comparison_${RUN_TS}.txt" || die "comparison failed"
+if [ "$CHOICE" != "both" ]; then
+    run_build "$CHOICE" "${RESULT_PREFIX}_${CHOICE}_${RUN_TS}"
+    exit 0
 fi
+
+BASE="${RESULT_PREFIX}_${RUN_TS}"
+mkdir "$BASE" || die "result folder ${BASE} already exists"
+ORDERS=("fast27 current" "current fast27")
+for r in 1 2; do
+    RUN_DIR="${BASE}/run${r}"
+    mkdir "$RUN_DIR" || die "could not create ${RUN_DIR}"
+    echo "${ORDERS[r-1]}" > "${RUN_DIR}/order.txt"
+    echo ""
+    echo ">>> RUN ${r} of 2, order: ${ORDERS[r-1]}"
+    clean_all
+    for b in ${ORDERS[r-1]}; do run_build "$b" "${RUN_DIR}/${b}"; done
+    # A failed table must not cancel run 2. It can be made again with --compare.
+    analyze compare "${RUN_DIR}/fast27" "${RUN_DIR}/current" "${RUN_DIR}/comparison.txt" \
+        || echo "WARNING: could not compare run ${r}; its results are still in ${RUN_DIR}/"
+done
+analyze combine "$BASE" || die "could not combine the runs; the results are still in ${BASE}/"
+echo ">>> Both runs done: ${BASE}/"

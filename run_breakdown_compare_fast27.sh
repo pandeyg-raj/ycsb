@@ -40,7 +40,7 @@ UPDATE_PROP=0.5
 MIN_WARMUP_OPS=1000000
 SETTLE_SECS=60            # extra wait after every node sees all nodes UN
 
-BD_NODES=(2 3 4 5 6)
+BD_NODES=(1 2 3 4 5)       # servers node1-node5; node0 (10.10.1.1) is the client
 SSH_USER=rzp5412
 CGROUP=/sys/fs/cgroup/mylimitedgroup
 DATA_DEV=dm-0              # /mydata LV
@@ -182,15 +182,18 @@ PYEOF
 # =============================================================================
 die() { echo "ERROR: $*"; exit 1; }
 
-remote() { local node=$1; shift; ssh ${SSH_USER}@10.10.1.${node} "$@"; }
+# IPs are offset by 1: node1 = 10.10.1.2 ... node5 = 10.10.1.6
+node_ip() { echo "10.10.1.$(($1 + 1))"; }
+
+remote() { local node=$1; shift; ssh ${SSH_USER}@$(node_ip $node) "$@"; }
 
 # Check both builds on every node. Nothing is stopped or deleted here.
 preflight() {
     echo "--- Checking both builds on every node ---"
     local bad=0 node
     for node in "${BD_NODES[@]}"; do
-        echo "node${node}:"
-        ssh ${SSH_USER}@10.10.1.${node} bash -s -- \
+        echo "node${node} ($(node_ip $node)):"
+        ssh ${SSH_USER}@$(node_ip $node) bash -s -- \
             "$DIR_fast27" "$SHA_fast27" "$DIR_current" "$SHA_current" \
             "$CGROUP" "$DATA_DEV" $CONF_FILES << 'EOF' || bad=1
 d1=$1; s1=$2; d2=$3; s2=$4; cgroup=$5; dev=$6; shift 6
@@ -249,7 +252,7 @@ stop_cluster() {
 
 wait_un() {
     local node=$1 a=0
-    until remote $node "${CASS_DIR}/bin/nodetool status 2>/dev/null | grep -w '10.10.1.${node}' | grep -q '^UN'"; do
+    until remote $node "${CASS_DIR}/bin/nodetool status 2>/dev/null | grep -w '$(node_ip $node)' | grep -q '^UN'"; do
         sleep 10; a=$((a + 1)); echo "  waiting for node${node} UN... (${a}/30)"
         [ "$a" -ge 30 ] && die "node${node} not UN after 5 min. Check ${CASS_DIR}/logs/system.log"
     done
@@ -365,7 +368,7 @@ collect() {
     local outfile=$1 node; shift
     : > "$outfile"
     for node in "${BD_NODES[@]}"; do
-        echo "-- node 10.10.1.$node --" >> "$outfile"
+        echo "-- node${node} ($(node_ip $node)) --" >> "$outfile"
         remote $node "${CASS_DIR}/bin/nodetool $*" >> "$outfile" 2>&1
     done
 }
@@ -529,7 +532,7 @@ read -r -p "Run threads (measure): " THREADS
 preflight
 
 echo ""
-echo "This STOPS all Cassandra processes on nodes ${BD_NODES[*]} and DELETES:"
+echo "This STOPS all Cassandra processes on ${BD_NODES[*]/#/node} and DELETES:"
 for b in "${BUILDS[@]}"; do v="DIR_${b}"; echo "  ${!v}/data (before and after its run)"; echo "  ${!v}/logs (after its run)"; done
 read -r -p "Continue? (yes/no): " ok
 [ "$ok" = "yes" ] || { echo "Aborted. Nothing was changed."; exit 1; }

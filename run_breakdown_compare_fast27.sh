@@ -11,6 +11,9 @@
 #   -> stop Cassandra, save system.log, delete that build's data/ and logs/.
 #   If a run fails, data/ and logs/ are kept so you can check what happened.
 #
+# "once" does one full run of each build: fast27 then current. It cleans up like
+#   "both" and uses the same result folders, but with run1 only, no combined.txt.
+#
 # "both" does two full runs with the order swapped:
 #   run1 = fast27 then current, run2 = current then fast27.
 #   Before each run, Cassandra is stopped and data/ and logs/ of BOTH builds
@@ -382,7 +385,7 @@ cleanup_build() {
     done
 }
 
-# Before each "both" run: stop Cassandra, then delete data/ and logs/ of both
+# Before each "once" or "both" run: stop Cassandra, then delete data/ and logs/ of both
 # builds on every node, so run1 and run2 start the same way.
 clean_all() {
     local node d
@@ -593,12 +596,15 @@ esac
 [ -x "$YCSB_DIR" ] && [ -f commonworkload ] || die "run this from the YCSB folder"
 [ -x "/mydata/${CREATE_TABLE_BIN}" ] || die "/mydata/${CREATE_TABLE_BIN} missing"
 
-read -r -p "Which build? (fast27/current/both, both = 2 runs with the order swapped): " CHOICE
+echo "once = fast27 then current, 1 run.  both = 2 runs with the order swapped."
+read -r -p "Which build? (fast27/current/once/both): " CHOICE
 case "$CHOICE" in
-    fast27|current) BUILDS=("$CHOICE") ;;
-    both)               BUILDS=(fast27 current) ;;
-    *) die "choose fast27, current or both" ;;
+    fast27|current) BUILDS=("$CHOICE"); ORDERS=() ;;
+    once)           BUILDS=(fast27 current); ORDERS=("fast27 current") ;;
+    both)           BUILDS=(fast27 current); ORDERS=("fast27 current" "current fast27") ;;
+    *) die "choose fast27, current, once or both" ;;
 esac
+RUNS=${#ORDERS[@]}         # 0 = only one build was chosen
 read -r -p "Write (load) threads: " WTHREADS
 read -r -p "Run threads (measure): " THREADS
 [[ "$WTHREADS" =~ ^[1-9][0-9]*$ && "$THREADS" =~ ^[1-9][0-9]*$ ]] || die "thread counts must be positive numbers"
@@ -607,33 +613,37 @@ preflight
 
 echo ""
 echo "This STOPS all Cassandra processes on ${BD_NODES[*]/#/node} and DELETES:"
-if [ "$CHOICE" = "both" ]; then WHEN="before each run and after each build"; LOGS_WHEN="$WHEN"
+if [ "$RUNS" -gt 0 ]; then WHEN="before each run and after each build"; LOGS_WHEN="$WHEN"
 else WHEN="before and after its run"; LOGS_WHEN="after its run"; fi
 for b in "${BUILDS[@]}"; do v="DIR_${b}"; echo "  ${!v}/data (${WHEN})"; echo "  ${!v}/logs (${LOGS_WHEN})"; done
+[ "$CHOICE" = "once" ] && echo "One run: fast27 then current.  Results are kept."
 [ "$CHOICE" = "both" ] && echo "Run 1: fast27 then current.  Run 2: current then fast27.  Results are kept."
 read -r -p "Continue? (yes/no): " ok
 [ "$ok" = "yes" ] || { echo "Aborted. Nothing was changed."; exit 1; }
 
 RUN_TS=$(date +%Y%m%d_%H%M%S)
-if [ "$CHOICE" != "both" ]; then
+if [ "$RUNS" -eq 0 ]; then
     run_build "$CHOICE" "${RESULT_PREFIX}_${CHOICE}_${RUN_TS}"
     exit 0
 fi
 
 BASE="${RESULT_PREFIX}_${RUN_TS}"
 mkdir "$BASE" || die "result folder ${BASE} already exists"
-ORDERS=("fast27 current" "current fast27")
-for r in 1 2; do
+for ((r = 1; r <= RUNS; r++)); do
     RUN_DIR="${BASE}/run${r}"
     mkdir "$RUN_DIR" || die "could not create ${RUN_DIR}"
     echo "${ORDERS[r-1]}" > "${RUN_DIR}/order.txt"
     echo ""
-    echo ">>> RUN ${r} of 2, order: ${ORDERS[r-1]}"
+    echo ">>> RUN ${r} of ${RUNS}, order: ${ORDERS[r-1]}"
     clean_all
     for b in ${ORDERS[r-1]}; do run_build "$b" "${RUN_DIR}/${b}"; done
-    # A failed table must not cancel run 2. It can be made again with --compare.
+    # A failed table must not cancel the next run. It can be made again with --compare.
     analyze compare "${RUN_DIR}/fast27" "${RUN_DIR}/current" "${RUN_DIR}/comparison.txt" \
         || echo "WARNING: could not compare run ${r}; its results are still in ${RUN_DIR}/"
 done
+if [ "$RUNS" -eq 1 ]; then
+    echo ">>> Run done: ${BASE}/run1/"
+    exit 0
+fi
 analyze combine "$BASE" || die "could not combine the runs; the results are still in ${BASE}/"
 echo ">>> Both runs done: ${BASE}/"

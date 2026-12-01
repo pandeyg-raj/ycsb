@@ -46,6 +46,7 @@ READ_PROP=0.5
 UPDATE_PROP=0.5
 MIN_WARMUP_OPS=1000000
 SETTLE_SECS=60            # extra wait after every node sees all nodes UN
+TEST_WAIT_SECS=0          # --test sets this: short wait instead of the compaction wait
 
 BD_NODES=(1 2 3 4 5)       # servers node1-node5; node0 (10.10.1.1) is the client
 SSH_USER=rzp5412
@@ -416,6 +417,12 @@ restart_in_cgroup() {
 # pending == 0 and the ycsb compaction count unchanged for 3 polls in a row
 wait_for_compaction_settle() {
     local poll=30 needed=3 node stable prev pending hist
+    # Not 0: EC encoding runs in the background and needs time to finish.
+    if [ "$TEST_WAIT_SECS" -gt 0 ]; then
+        echo "--- TEST MODE: skipping the compaction wait, waiting ${TEST_WAIT_SECS}s for EC encoding ---"
+        sleep "$TEST_WAIT_SECS"
+        return 0
+    fi
     echo "--- Waiting for compaction to settle ---"
     for node in "${BD_NODES[@]}"; do
         stable=0; prev=-1
@@ -576,7 +583,7 @@ case "${1:-}" in
         [ $# -eq 3 ] || die "usage: $0 --compare FAST27_DIR CURRENT_DIR"
         analyze compare "$2" "$3"; exit $? ;;
     --test)
-        RECORD_COUNT=10000; MEASURE_OPS=2000; MIN_WARMUP_OPS=2000
+        RECORD_COUNT=10000; MEASURE_OPS=2000; MIN_WARMUP_OPS=2000; TEST_WAIT_SECS=15
         RESULT_PREFIX="result_TEST_compare_fast27"
         echo ">>> TEST MODE: ${RECORD_COUNT} records, ${MEASURE_OPS} ops (results are not meaningful)" ;;
     "") ;;

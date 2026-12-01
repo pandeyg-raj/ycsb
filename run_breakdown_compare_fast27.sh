@@ -3,8 +3,8 @@
 # run_breakdown_compare_fast27.sh
 #
 # Based on run_breakdown_cachemiss.sh. Compares two LEAST (EC) builds:
-#   fast27 = branch fast27  (805a255cc0, before the changes)
-#   current    = branch mycassandra (29c91b86e5, with the changes)
+#   fast27  = branch fast27-timers  (d73196dc4a = 805a255cc0 + timers, before the changes)
+#   current = branch current-timers (a9a5505283 = 29c91b86e5 + timers, with the changes)
 #
 # Per build (one run): wipe that build's data -> load -> settle -> 32GB cgroup
 #   restart -> warmup -> 50/50 workload with compaction ON -> settle -> summary
@@ -28,10 +28,10 @@
 # =============================================================================
 
 # -- Builds (edit the folders if yours are different) -------------------------
-DIR_fast27=/mydata/cassandra_fast27
-DIR_current=/mydata/cassandra
-SHA_fast27=805a255cc0bdaea4ff1a3ed40f181c90d53ee86d
-SHA_current=29c91b86e5cf5869ed60b46e953f958023015d67
+DIR_fast27=/mydata/fast27-timers
+DIR_current=/mydata/current-timers
+SHA_fast27=d73196dc4a667ce11d31feb149c0c618149b3ad9
+SHA_current=a9a5505283b8ca58c7f71f4ec0a14ed8bc6d15ef
 
 # -- Config (same values as run_breakdown_cachemiss.sh) -----------------------
 YCSB_DIR=bin/ycsb.sh

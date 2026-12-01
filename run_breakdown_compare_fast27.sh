@@ -4,7 +4,7 @@
 #
 # Based on run_breakdown_cachemiss.sh. Compares two LEAST (EC) builds:
 #   fast27  = branch fast27-timers  (d73196dc4a = 805a255cc0 + timers, before the changes)
-#   current = branch current-timers (a9a5505283 = 29c91b86e5 + timers, with the changes)
+#   current = branch combine-once-timers (c2b09cba51 = 29c91b86e5 + timers + combine-once fix)
 #
 # Per build (one run): wipe that build's data -> load -> settle -> 32GB cgroup
 #   restart -> warmup -> 50/50 workload with compaction ON -> settle -> summary
@@ -29,9 +29,9 @@
 
 # -- Builds (edit the folders if yours are different) -------------------------
 DIR_fast27=/mydata/fast27-timers
-DIR_current=/mydata/current-timers
+DIR_current=/mydata/combine-once-timers
 SHA_fast27=d73196dc4a667ce11d31feb149c0c618149b3ad9
-SHA_current=a9a5505283b8ca58c7f71f4ec0a14ed8bc6d15ef
+SHA_current=c2b09cba519ab23fc7f8b470dfefe96a902dd0b9
 
 # -- Config (same values as run_breakdown_cachemiss.sh) -----------------------
 YCSB_DIR=bin/ycsb.sh

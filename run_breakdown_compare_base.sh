@@ -6,6 +6,9 @@
 #   cassandra = branch baseBranch  (56a7c3f76b), RF=3, create_table_rep_compr_on
 #   least     = branch mycassandra (751980a3dc), RF=5, create_table_ec_compr_on
 # Both get the same records, warmup reads, threads, memory limit and workload.
+# The script asks which table program cassandra uses:
+#   normal = create_table_rep_compr_on       (speculative_retry default, 99p)
+#   spec   = create_table_rep_compr_on_spec  (speculative_retry = 'ALWAYS')
 #
 # Per build (one run): wipe that build's data -> load -> settle -> 32GB cgroup
 #   restart -> warmup -> 50/50 workload with compaction ON -> settle -> summary
@@ -533,11 +536,13 @@ run_build() {
     local LOG="${OUT_DIR}/run.log"
     echo "records=${RECORD_COUNT} field=${FIELD_LENGTH} ops=${MEASURE_OPS} read=${READ_PROP} update=${UPDATE_PROP} dist=${REQUEST_DIST} cache=${CACHE_SIZE} compression=${COMPRESSION} load_threads=${WTHREADS} run_threads=${THREADS} cl=QUORUM compaction=on" \
         > "${OUT_DIR}/settings.txt"
+    echo "/mydata/${CREATE_TABLE_BIN}" > "${OUT_DIR}/table_program.txt"
 
     echo ""
     echo "################################################################"
     echo ">>> ${BUILD} | ${CASS_DIR} | ${EXPECTED_SHA:0:10}"
     echo ">>> $(cat "${OUT_DIR}/settings.txt")"
+    echo ">>> table program: /mydata/${CREATE_TABLE_BIN}"
     echo "################################################################"
 
     # 1) Fresh cluster + load (load CL comes from commonworkload, as in the base script)
@@ -653,6 +658,15 @@ RUNS=${#ORDERS[@]}         # 0 = only one build was chosen
 read -r -p "Write (load) threads: " WTHREADS
 read -r -p "Run threads (measure): " THREADS
 [[ "$WTHREADS" =~ ^[1-9][0-9]*$ && "$THREADS" =~ ^[1-9][0-9]*$ ]] || die "thread counts must be positive numbers"
+if [[ " ${BUILDS[*]} " == *" cassandra "* ]]; then
+    read -r -p "Cassandra table: normal or spec (speculative_retry = 'ALWAYS')? (normal/spec): " TBL
+    case "$TBL" in
+        normal) ;;
+        spec)   TABLE_BIN_cassandra="${TABLE_BIN_cassandra}_spec" ;;
+        *) die "choose normal or spec" ;;
+    esac
+    [ -x "/mydata/${TABLE_BIN_cassandra}" ] || die "/mydata/${TABLE_BIN_cassandra} missing"
+fi
 
 preflight
 
@@ -663,6 +677,7 @@ else WHEN="before and after its run"; LOGS_WHEN="after its run"; fi
 for b in "${BUILDS[@]}"; do v="DIR_${b}"; echo "  ${!v}/data (${WHEN})"; echo "  ${!v}/logs (${LOGS_WHEN})"; done
 [ "$CHOICE" = "once" ] && echo "One run: cassandra then least.  Results are kept."
 [ "$CHOICE" = "both" ] && echo "Run 1: cassandra then least.  Run 2: least then cassandra.  Results are kept."
+[[ " ${BUILDS[*]} " == *" cassandra "* ]] && echo "Cassandra table program: /mydata/${TABLE_BIN_cassandra}"
 read -r -p "Continue? (yes/no): " ok
 [ "$ok" = "yes" ] || { echo "Aborted. Nothing was changed."; exit 1; }
 

@@ -45,7 +45,7 @@ TABLE_BIN_cassandra=create_table_rep_compr_on
 RF_cassandra=3
 
 DIR_least=/mydata/mycassandra       # branch mycassandra
-SHA_least=751980a3dc582d5f3ed3bdee09410bcbc337ec78
+SHA_least=2ea094b8a0b1fd81c579d40f7080dc61c0510e20
 TABLE_BIN_least=create_table_ec_compr_on
 RF_least=5
 

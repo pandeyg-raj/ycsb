@@ -90,7 +90,7 @@ case "${1:-}" in
     "") ;;
     *) die "unknown option '$1'" ;;
 esac
-[ -x "$MAIN" ] || die "run this from the YCSB folder ($MAIN not found)"
+[ -f "$MAIN" ] || die "run this from the YCSB folder ($MAIN not found)"
 
 read -r -p "Number of pairs (each pair = one old and one new run): " PAIRS
 read -r -p "Write (load) threads: " WTHREADS
@@ -123,7 +123,7 @@ for ((i = 1; i <= ${#ORDER[@]}; i++)); do
     echo ">>> A/B run ${i} of ${#ORDER[@]}: ${v} (${!dvar} @ ${!svar:0:10})  $(date '+%F %T')"
     echo "################################################################"
     AB_DIR_least="${!dvar}" AB_SHA_least="${!svar}" AB_RESULT_PREFIX="${BASE}/r${i}_${v}" \
-        "$MAIN" $TEST <<< "least"$'\n'"${WTHREADS}"$'\n'"${THREADS}"$'\n'"yes"
+        bash "$MAIN" $TEST <<< "least"$'\n'"${WTHREADS}"$'\n'"${THREADS}"$'\n'"yes"
     rc=$?
     out=( "${BASE}/r${i}_${v}_least_"* )
     [ "$rc" = 0 ] || die "run ${i} (${v}) failed (exit ${rc}); results so far are in ${BASE}/ ${out[*]}"

@@ -36,9 +36,10 @@
 
 # -- Builds (edit the folders if yours are different) -------------------------
 DIR_cassandra=/mydata/baseBranch
-DIR_least=/mydata/mycassandra
+# run_least_ab.sh sets AB_DIR_least / AB_SHA_least / AB_RESULT_PREFIX to test another LEAST commit.
+DIR_least=${AB_DIR_least:-/mydata/mycassandra}
 SHA_cassandra=56a7c3f76bd6220336272b9bea369497f99ac3ed
-SHA_least=dcbf88cf8b3559957a5c965bd455928b7fefe383
+SHA_least=${AB_SHA_least:-dcbf88cf8b3559957a5c965bd455928b7fefe383}
 
 # -- Config (same values as run_breakdown_cachemiss.sh) -----------------------
 YCSB_DIR=bin/ycsb.sh
@@ -64,7 +65,7 @@ TABLE_BIN_least="create_table_ec_compr_${COMPRESSION}"
 RF_cassandra=3
 RF_least=5
 CONF_FILES="cassandra.yaml cassandra-env.sh jvm-server.options jvm11-server.options jvm17-server.options"
-RESULT_PREFIX="result_compare_base"
+RESULT_PREFIX="${AB_RESULT_PREFIX:-result_compare_base}"
 
 # =============================================================================
 # Summary and comparison
@@ -635,7 +636,7 @@ case "${1:-}" in
         analyze compare "$2" "$3"; exit $? ;;
     --test)
         RECORD_COUNT=10000; MEASURE_OPS=2000; MIN_WARMUP_OPS=2000; TEST_WAIT_SECS=15
-        RESULT_PREFIX="result_TEST_compare_base"
+        RESULT_PREFIX="${AB_RESULT_PREFIX:-result_TEST_compare_base}"
         echo ">>> TEST MODE: ${RECORD_COUNT} records, ${MEASURE_OPS} ops (results are not meaningful)" ;;
     "") ;;
     *) die "unknown option '$1'" ;;

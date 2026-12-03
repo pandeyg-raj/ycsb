@@ -11,6 +11,8 @@
 # Runs come in pairs and the order alternates, so slow drift over the session
 # affects both commits the same way:
 #   pair 1: old new   pair 2: new old   pair 3: old new ...
+# Optionally one Cassandra base run (/mydata/baseBranch, normal table) follows,
+# with the same workload, so all three are measured with the same CPU settings.
 #
 # CPU speed: every machine (node0-node5) must run with the performance
 # governor and the C1E and C6 idle states disabled (cpu_fixed.sh on). This is
@@ -18,6 +20,7 @@
 # not so. The CPU clock of every machine is sampled every 30 s (cpu_mhz.txt).
 #
 # Results: result_ab_TIME/r1_old, r2_new, ... (one normal "least" result each),
+#   rN_base (the Cassandra base result, if chosen),
 #   runs.txt, cpu.txt, cpu_mhz.txt, and ab_summary.txt (updated after every run).
 #
 # Run from the YCSB folder, inside tmux:
@@ -31,6 +34,8 @@ DIR_old=/mydata/least_old
 SHA_old=2ea094b8a0b1fd81c579d40f7080dc61c0510e20
 DIR_new=/mydata/mycassandra
 SHA_new=dcbf88cf8b3559957a5c965bd455928b7fefe383
+DIR_base=/mydata/baseBranch    # only shown and recorded; the compare script checks it
+SHA_base=56a7c3f76bd6220336272b9bea369497f99ac3ed
 PREFIX=result_ab
 SSH_USER=rzp5412
 CPU_HOSTS="1 2 3 4 5 6"      # 10.10.1.1 = node0 (client), 10.10.1.2-6 = node1-node5
@@ -113,13 +118,14 @@ def extras(d):
     return m
 
 runs = []
-for d in sorted(os.listdir(base), key=lambda x: int(re.match(r'r(\d+)_', x).group(1)) if re.match(r'r\d+_(old|new)$', x) else 0):
-    m = re.match(r'r(\d+)_(old|new)$', d)
+for d in sorted(os.listdir(base), key=lambda x: int(re.match(r'r(\d+)_', x).group(1)) if re.match(r'r\d+_(old|new|base)$', x) else 0):
+    m = re.match(r'r(\d+)_(old|new|base)$', d)
     p = os.path.join(base, d, "summary.json")
     if m and os.path.exists(p):
         j = json.load(open(p))
-        if j["build"] != "least":
-            sys.exit(f"ERROR: {d} is not a least result")
+        want = "cassandra" if m.group(2) == "base" else "least"
+        if j["build"] != want:
+            sys.exit(f"ERROR: {d} is not a {want} result")
         j["metrics"].update(extras(d))
         runs.append((int(m.group(1)), m.group(2), j, open(os.path.join(base, d, "settings.txt")).read()))
 if not runs:
@@ -128,6 +134,7 @@ if len({r[3] for r in runs}) != 1:
     sys.exit("ERROR: the runs used different settings (see settings.txt)")
 old = [r for r in runs if r[1] == "old"]
 new = [r for r in runs if r[1] == "new"]
+bas = [r for r in runs if r[1] == "base"]
 keys = []
 for r in runs:
     keys += [k for k in r[2]["metrics"] if k not in keys]
@@ -138,11 +145,13 @@ pairs = []
 byrun = {r[0]: r for r in runs}
 for i in range(1, max(byrun) + 1, 2):
     a, b = byrun.get(i), byrun.get(i + 1)
-    if a and b:
+    if a and b and {a[1], b[1]} == {"old", "new"}:
         pairs.append({a[1]: a, b[1]: b})
 heads = [f"r{r[0]}_{r[1]}" for r in runs] + ["old avg", "new avg", "new vs old"] + [f"pair{i + 1}" for i in range(len(pairs))]
+if bas:
+    heads += ["old vs base", "new vs base"]
 lines = ["=== LEAST A/B: old = 2ea094b8a0 (iterator fix), new = dcbf88cf8b (memtable-only signal read) ===",
-         f"{len(old)} old run(s), {len(new)} new run(s), {len(pairs)} complete pair(s)",
+         f"{len(old)} old run(s), {len(new)} new run(s), {len(pairs)} complete pair(s), {len(bas)} Cassandra base run(s) (56a7c3f76b, RF=3)",
          "CPU fixed speed checked before every run: " + ("yes (cpu.txt)" if os.path.exists(os.path.join(base, "cpu.txt")) else "NO (no cpu.txt)"),
          f"{'Metric':36s}" + "".join(f"{h:>14s}" for h in heads)]
 for k in keys:
@@ -150,8 +159,12 @@ for k in keys:
     fmt = lambda v: f"{v:>14,.3f}" if isinstance(v, float) else (f"{v:>14,}" if v is not None else f"{'n/a':>14s}")
     o, n = avg(old, k), avg(new, k)
     pc = [pct(p["old"][2]["metrics"].get(k), p["new"][2]["metrics"].get(k)) for p in pairs]
+    if bas:
+        b = avg(bas, k)
+        pc += [pct(b, o), pct(b, n)]
     lines.append(f"{k:36s}" + "".join(fmt(v) for v in vals) + fmt(o) + fmt(n) + f"{pct(o, n):>14s}" + "".join(f"{c:>14s}" for c in pc))
 lines.append("new vs old = change of the averages; pairN = change within that pair (new relative to old).")
+lines.append("old/new vs base = LEAST average relative to the Cassandra base run (old avg and new avg do not include base).")
 lines.append("Latency, disk reads and refaults: lower is better. Throughput: higher is better.")
 lines.append("p50/p95/p99 averages are averages of each run's percentile.")
 lines.append("srv = breakdown timer, average of the 5 servers. encoding and MemtableRead run the same code in both")
@@ -182,14 +195,18 @@ read -r -p "Write (load) threads: " WTHREADS
 read -r -p "Run threads (measure): " THREADS
 [[ "$PAIRS" =~ ^[1-9]$ ]] || die "pairs must be 1-9"
 [[ "$WTHREADS" =~ ^[1-9][0-9]*$ && "$THREADS" =~ ^[1-9][0-9]*$ ]] || die "thread counts must be positive numbers"
+read -r -p "Also run Cassandra base (baseBranch, normal table) after the LEAST runs? (yes/no): " WITH_BASE
+[[ "$WITH_BASE" =~ ^(yes|no)$ ]] || die "answer yes or no"
 
 ORDER=()
 for ((p = 1; p <= PAIRS; p++)); do
     if [ $((p % 2)) = 1 ]; then ORDER+=(old new); else ORDER+=(new old); fi
 done
+[ "$WITH_BASE" = yes ] && ORDER+=(base)
 echo ""
 echo "old = ${DIR_old} @ ${SHA_old:0:10}"
 echo "new = ${DIR_new} @ ${SHA_new:0:10}"
+[ "$WITH_BASE" = yes ] && echo "base = ${DIR_base} @ ${SHA_base:0:10} (Cassandra, RF=3, normal table)"
 echo "Run order: ${ORDER[*]}  (${#ORDER[@]} runs, threads ${WTHREADS}/${THREADS})"
 echo "Each run stops Cassandra and deletes data/ and logs/ of its own folder before and after it."
 echo "Every run first checks both folders on every node and the CPU settings, and stops if anything is wrong."
@@ -200,6 +217,7 @@ BASE="${PREFIX}_$(date +%Y%m%d_%H%M%S)"
 mkdir "$BASE" || die "result folder ${BASE} already exists"
 echo "old ${DIR_old} ${SHA_old}" > "${BASE}/builds.txt"
 echo "new ${DIR_new} ${SHA_new}" >> "${BASE}/builds.txt"
+[ "$WITH_BASE" = yes ] && echo "base ${DIR_base} ${SHA_base}" >> "${BASE}/builds.txt"
 echo "between" > "${BASE}/.current"
 sampler &
 SAMPLER=$!
@@ -215,11 +233,19 @@ for ((i = 1; i <= ${#ORDER[@]}; i++)); do
     printf '== before r%s_%s %s\n%s\n' "$i" "$v" "$(date '+%F %T')" "$cpu" >> "${BASE}/cpu.txt"
     [ "$crc" = 0 ] || { echo "$cpu"; die "CPU is not at fixed speed before run ${i}; nothing was started (see ${BASE}/cpu.txt)"; }
     echo "r${i}_${v}" > "${BASE}/.current"
-    AB_DIR_least="${!dvar}" AB_SHA_least="${!svar}" AB_RESULT_PREFIX="${BASE}/r${i}_${v}" \
-        bash "$MAIN" $TEST <<< "least"$'\n'"${WTHREADS}"$'\n'"${THREADS}"$'\n'"yes"
-    rc=$?
+    if [ "$v" = base ]; then
+        AB_RESULT_PREFIX="${BASE}/r${i}_${v}" \
+            bash "$MAIN" $TEST <<< "cassandra"$'\n'"${WTHREADS}"$'\n'"${THREADS}"$'\n'"normal"$'\n'"yes"
+        rc=$?
+        b=cassandra
+    else
+        AB_DIR_least="${!dvar}" AB_SHA_least="${!svar}" AB_RESULT_PREFIX="${BASE}/r${i}_${v}" \
+            bash "$MAIN" $TEST <<< "least"$'\n'"${WTHREADS}"$'\n'"${THREADS}"$'\n'"yes"
+        rc=$?
+        b=least
+    fi
     echo "between" > "${BASE}/.current"
-    out=( "${BASE}/r${i}_${v}_least_"* )
+    out=( "${BASE}/r${i}_${v}_${b}_"* )
     [ "$rc" = 0 ] || die "run ${i} (${v}) failed (exit ${rc}); results so far are in ${BASE}/ ${out[*]}"
     [ ${#out[@]} = 1 ] && [ -f "${out[0]}/summary.json" ] || die "run ${i} (${v}): result folder not found in ${BASE}/"
     mv "${out[0]}" "${BASE}/r${i}_${v}" || die "could not rename ${out[0]}"

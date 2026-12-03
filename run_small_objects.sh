@@ -27,6 +27,9 @@
 #   bash run_small_objects.sh --resume DIR        continue after a stop (add --test for a test folder)
 #   bash run_small_objects.sh --load-test SYSTEM  compare load threads (cassandra or least)
 #   bash run_small_objects.sh --summarize DIR     make the tables again
+#   bash run_small_objects.sh --status [DIR]      progress of the latest (or given) run;
+#                                                 only reads files, safe at any time
+#     every minute: watch -n 60 bash run_small_objects.sh --status
 #
 # Failed operations (for example, scan timeouts) do NOT stop the script. They are
 # counted, shown as warnings and listed in summary.txt. It does stop if every
@@ -1097,6 +1100,104 @@ load_test() {
 }
 
 # =============================================================================
+# --status: progress, read only from the result folder (changes nothing)
+# =============================================================================
+fmt_secs() {        # seconds -> "2h 05m" or "4m 10s"
+    local s=$1
+    [ "$s" -gt 0 ] 2> /dev/null || s=0
+    if [ "$s" -ge 3600 ]; then printf '%dh %02dm' $((s / 3600)) $((s % 3600 / 60)); else printf '%dm %02ds' $((s / 60)) $((s % 60)); fi
+}
+
+ycsb_progress() {   # log, total ops: from YCSB's status line, written every 10 s
+    local line
+    line=$(grep -aoE '[0-9]+ operations; [0-9.]+ current ops/sec' "$1" 2> /dev/null | tail -1)
+    [ -n "$line" ] || { echo "starting"; return 0; }
+    awk -v line="$line" -v t="$2" 'BEGIN {
+        split(line, f, " "); n = f[1]; r = f[3]
+        printf "%d of %d (%.1f%%), %.0f ops/s", n, t, (t > 0 ? 100 * n / t : 0), r
+        if (r > 0 && t > n) { s = int((t - n) / r); printf ", about %dh %02dm left", int(s / 3600), int((s % 3600) / 60) } }'
+}
+
+status_main() {     # [result folder]
+    local b=${1%/} now pid state last sizes systems ops scan_ops wfirst wstep size sys out recs
+    local first lastts phase detail n total done_runs=0 all_runs=0 w wdone
+    if [ -z "$b" ]; then
+        b=$(ls -dt result_small_objects_2* result_TEST_small_objects_2* 2> /dev/null | head -1)
+        [ -n "$b" ] || die "no result folder found here (run this from the YCSB folder)"
+    fi
+    [ -f "$b/settings.txt" ] || die "${b}/settings.txt not found"
+    now=$(date +%s)
+    sizes=$(sed -n 's/.* sizes=\([0-9 ]*\) systems=.*/\1/p' "$b/settings.txt")
+    systems=$(sed -n 's/.* systems=\([a-z ]*\) workloads=.*/\1/p' "$b/settings.txt")
+    ops=$(grep -oE '^ops=[0-9]+' "$b/settings.txt" | cut -d= -f2)
+    scan_ops=$(grep -oE 'scan_ops=[0-9]+' "$b/settings.txt" | cut -d= -f2)
+    wfirst=$(grep -oE '^warmup_first=[0-9]+' "$b/settings.txt" | cut -d= -f2)
+    wstep=$(grep -oE ' step=[0-9]+' "$b/settings.txt" | cut -d= -f2)
+
+    pid=$(cat "$b/.pid" 2> /dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null && grep -qaF "$(basename "$0")" "/proc/$pid/cmdline" 2> /dev/null; then
+        state=running
+    else
+        state=stopped
+    fi
+    last=$(tail -1 "$b/progress.log" 2> /dev/null)
+    first=$(head -1 "$b/progress.log" 2> /dev/null | cut -c1-19)
+    echo "Results: ${b}/   started ${first}"
+    if [[ "$last" == *"ALL RUNS DONE"* ]]; then
+        echo "State:   FINISHED (${last:0:19})"
+    elif [ "$state" = running ] && [[ "$last" == *" paused: "* ]]; then
+        echo "State:   WAITING FOR YOU: press Enter twice in the script's window (paused since ${last:11:8})"
+    elif [ "$state" = running ]; then
+        echo "State:   running, $(fmt_secs $((now - $(date -d "$first" +%s 2> /dev/null || echo "$now")))) so far"
+    else
+        n=$(grep 'ERROR' "$b/progress.log" 2> /dev/null | tail -1 | cut -c21-)
+        echo "State:   NOT RUNNING. Last error: ${n:-none logged (the script was stopped, killed, or the machine restarted)}"
+        echo "         Continue with: bash $(basename "$0") --resume ${b}"
+    fi
+    echo ""
+    for size in $sizes; do
+        recs=$(grep -oE "^records_${size}B=[0-9]+" "$b/settings.txt" | cut -d= -f2)
+        for sys in $systems; do
+            all_runs=$((all_runs + 1))
+            out="$b/size_${size}/${sys}"
+            if [ -f "$out/DONE" ]; then
+                done_runs=$((done_runs + 1))
+                printf '  [done]  %4s B %-9s  took %s\n' "$size" "$sys" \
+                    "$(fmt_secs $(( $(tail -1 "$out/timings.txt" | cut -d' ' -f1) - $(head -1 "$out/timings.txt" | cut -d' ' -f1) )))"
+            elif [ -f "$out/timings.txt" ]; then
+                lastts=$(tail -1 "$out/timings.txt" | cut -d' ' -f1)
+                phase=$(tail -1 "$out/timings.txt" | cut -d' ' -f2-)
+                detail=""
+                case "$phase" in
+                    load) detail=$(ycsb_progress "$out/load.log" "$recs") ;;
+                    warmup)
+                        n=$(ls "$out"/warmup_*.log 2> /dev/null | wc -l)
+                        if [ "$n" -gt 0 ]; then
+                            total=$wstep; [ "$n" = 1 ] && total=$wfirst
+                            detail="batch ${n}: $(ycsb_progress "$out/warmup_${n}.log" "$total"); disk bytes/read so far: $(awk '!/^#/{printf "%s ", $3}' "$out/warmup.txt" 2> /dev/null)"
+                        fi ;;
+                    "workload "*)
+                        w=${phase#workload }; total=$ops; [ "$w" = E ] && total=$scan_ops
+                        detail=$(ycsb_progress "$out/${w}.log" "$total") ;;
+                esac
+                wdone=$(for w in $(sed -n 's/.* workloads=\([A-Z ]*\)$/\1/p' "$b/settings.txt"); do [ -f "$out/${w}.json" ] && printf '%s ' "$w"; done)
+                [ "$state" = running ] && printf '  [now]   ' || printf '  [STOP]  '
+                printf '%4s B %-9s  %s (%s in this step)%s\n' "$size" "$sys" "$phase" "$(fmt_secs $((now - lastts)))" "${wdone:+; workloads done: ${wdone}}"
+                [ -z "$detail" ] || echo "                            ${detail}"
+            else
+                printf '  [ ]     %4s B %-9s  %s records\n' "$size" "$sys" "$recs"
+            fi
+        done
+    done
+    echo ""
+    echo "Runs done: ${done_runs} of ${all_runs}"
+    if [ -s "$b/cpu_mhz.txt" ]; then
+        echo "CPU clock (MHz) at $(tail -1 "$b/cpu_mhz.txt" | cut -c12-19): $(tail -6 "$b/cpu_mhz.txt" | sort -k5,5 | awk '{printf "%s=%s ", $5, $6}')"
+    fi
+    echo "Last log line: ${last}"
+}
+
+# =============================================================================
 # Main
 # =============================================================================
 print_settings() {
@@ -1121,6 +1222,7 @@ while [ $# -gt 0 ]; do
         --resume)    [ -n "${2:-}" ] || die "usage: $0 [--test] --resume DIR"; RESUME_DIR=${2%/}; shift ;;
         --load-test) [[ "${2:-}" =~ ^(cassandra|least)$ ]] || die "usage: $0 --load-test cassandra|least"; LOAD_TEST_SYSTEM=$2; shift ;;
         --summarize) [ -d "${2:-}" ] || die "usage: $0 --summarize DIR"; analyze table "${2%/}"; exit $? ;;
+        --status)    status_main "${2:-}"; exit $? ;;
         *) die "unknown option '$1'" ;;
     esac
     shift
@@ -1185,10 +1287,11 @@ else
 fi
 echo "Results: ${BASE}/"
 echo "between none" > "$BASE/.cpu_label"
+echo $$ > "$BASE/.pid"              # for --status
 # Started in a subshell, so it is not a child of this script: the plain "wait" in
 # stop_nodes and snapshot must not wait for it. It stops by itself when this script ends.
 ( cpu_sampler $$ > /dev/null 2>&1 & echo $! > "$BASE/.cpu_sampler_pid" )
-trap 'p=$(cat "$BASE/.cpu_sampler_pid" 2> /dev/null); [ -n "$p" ] && { pkill -P "$p" 2> /dev/null; kill "$p" 2> /dev/null; }; rm -f "$BASE/.cpu_sampler_pid"' EXIT
+trap 'p=$(cat "$BASE/.cpu_sampler_pid" 2> /dev/null); [ -n "$p" ] && { pkill -P "$p" 2> /dev/null; kill "$p" 2> /dev/null; }; rm -f "$BASE/.cpu_sampler_pid" "$BASE/.pid"' EXIT
 
 for size in "${SIZES[@]}"; do
     for s in "${SYSTEMS[@]}"; do run_one "$size" "$s"; done

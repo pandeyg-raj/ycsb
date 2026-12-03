@@ -18,8 +18,8 @@
 #      no reload, restart or compaction/encoding wait in between
 #   8. save results and logs, stop, delete this build's data/ and logs/
 #
-# The script pauses after the first load and after the first size. Each pause
-# needs Enter TWICE. (Change PAUSE_AFTER_* below to turn a pause off.)
+# The script can pause after the first load and after the first size (both off now;
+# set PAUSE_AFTER_* below to yes to turn one on). Each pause needs Enter TWICE.
 #
 # Run from the YCSB folder, inside tmux:
 #   bash run_small_objects.sh                     real run
@@ -48,7 +48,7 @@ TABLE_BIN_cassandra=create_table_rep_compr_on
 RF_cassandra=3
 
 DIR_least=/mydata/mycassandra       # branch mycassandra
-SHA_least=dcbf88cf8b3559957a5c965bd455928b7fefe383
+SHA_least=dba94a77c1e2a1e395dbc0c0d4118b67a4ef4813
 TABLE_BIN_least=create_table_ec_compr_on
 RF_least=5
 
@@ -74,8 +74,8 @@ WARMUP_NEAR_ZERO=200                # ... or all at or below this many disk byte
 # -- Checks and pauses --------------------------------------------------------
 MAX_MISSING_INSERTS=0.1             # % of records that may be missing after the load
 MIN_ENCODED=99                      # % of 5 encodings per record needed after the load
-PAUSE_AFTER_FIRST_LOAD=yes
-PAUSE_AFTER_FIRST_SIZE=yes
+PAUSE_AFTER_FIRST_LOAD=no
+PAUSE_AFTER_FIRST_SIZE=no
 
 # -- Load test (--load-test) ----------------------------------------------------
 LOAD_TEST_THREADS=(8 32 64)

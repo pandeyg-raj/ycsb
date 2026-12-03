@@ -4,7 +4,7 @@
 #
 # Same steps as old/run_breakdown_compare_fast27.sh. Compares regular Cassandra and LEAST:
 #   cassandra = branch baseBranch  (56a7c3f76b), RF=3, create_table_rep_compr_on
-#   least     = branch mycassandra (dcbf88cf8b), RF=5, create_table_ec_compr_on
+#   least     = branch mycassandra (dba94a77c1), RF=5, create_table_ec_compr_on
 # Both get the same records, warmup reads, threads, memory limit and workload.
 # The script asks which table program cassandra uses:
 #   normal = create_table_rep_compr_on       (speculative_retry default, 99p)
@@ -39,7 +39,7 @@ DIR_cassandra=/mydata/baseBranch
 # run_least_ab.sh sets AB_DIR_least / AB_SHA_least / AB_RESULT_PREFIX to test another LEAST commit.
 DIR_least=${AB_DIR_least:-/mydata/mycassandra}
 SHA_cassandra=56a7c3f76bd6220336272b9bea369497f99ac3ed
-SHA_least=${AB_SHA_least:-dcbf88cf8b3559957a5c965bd455928b7fefe383}
+SHA_least=${AB_SHA_least:-dba94a77c1e2a1e395dbc0c0d4118b67a4ef4813}
 
 # -- Config (same values as old/run_breakdown_cachemiss.sh) -------------------
 YCSB_DIR=bin/ycsb.sh

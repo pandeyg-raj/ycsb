@@ -93,6 +93,12 @@ SETTLE_SECS=60                      # extra wait after every node sees all nodes
 POLL_SECS=30                        # between encoding and compaction checks
 CONF_FILES="cassandra.yaml cassandra-env.sh jvm-server.options jvm11-server.options jvm17-server.options"
 RESULT_PREFIX=result_small_objects
+# CPU power settings on node0-node5, checked before every run (both systems use the same):
+#   default = schedutil governor, C1E and C6 enabled (the machines' normal settings)
+#   fixed   = performance governor, C1E and C6 disabled (cpu_fixed.sh on)
+CPU_MODE=default
+CPU_HOSTS=(0 1 2 3 4 5)             # node0 (client) and node1-node5
+CPU_SAMPLE_SECS=30                  # CPU clock samples (cpu_mhz.txt)
 TEST_MODE=no
 TEST_WAIT_SECS=15                   # --test: replaces the compaction wait
 
@@ -369,7 +375,69 @@ die() {
     exit 1
 }
 say() { echo "$(date '+%F %T') $*"; [ -z "$BASE" ] || echo "$(date '+%F %T') $*" >> "$BASE/progress.log"; }
-phase() { echo "$(date +%s) $1" >> "$OUT/timings.txt"; say "[${SIZE} B ${SYSTEM}] $1"; }
+phase() {
+    echo "$(date +%s) $1" >> "$OUT/timings.txt"; say "[${SIZE} B ${SYSTEM}] $1"
+    [ -z "$BASE" ] || echo "${SIZE}B_${SYSTEM} ${1// /_}" > "$BASE/.cpu_label"
+}
+
+# -- CPU power settings ----------------------------------------------------------
+# Prints "gov=[16 schedutil] c1e_c6_off=0/32 mhz=1200": the governors in use, how many
+# of the C1E/C6 idle states are disabled (of all C1E/C6 states), and the average clock.
+CPU_STATE=$(cat << 'EOF'
+c=/sys/devices/system/cpu
+g=$(cat $c/cpu[0-9]*/cpufreq/scaling_governor | sort | uniq -c | xargs)
+off=0; all=0
+for s in $c/cpu[0-9]*/cpuidle/state*; do
+    case $(cat $s/name) in C1E|C6) all=$((all + 1)); [ "$(cat $s/disable)" = 1 ] && off=$((off + 1)) ;; esac
+done
+m=$(awk '/MHz/{s+=$4; n++} END{printf "%.0f", s/n}' /proc/cpuinfo)
+echo "gov=[$g] c1e_c6_off=$off/$all mhz=$m"
+EOF
+)
+cpu_state() { timeout 20 ssh -n "${SSH_USER}@$(node_ip "$1")" "$CPU_STATE" 2> /dev/null; }
+cpu_ok() {          # state line -> true if it matches CPU_MODE
+    local re='^gov=\[[0-9]+ ([a-z]+)\] c1e_c6_off=([0-9]+)/([0-9]+) mhz=[0-9]+$'
+    [[ "$1" =~ $re ]] && [ "${BASH_REMATCH[3]}" -gt 0 ] || return 1
+    case $CPU_MODE in
+        default) [ "${BASH_REMATCH[1]}" = schedutil ] && [ "${BASH_REMATCH[2]}" = 0 ] ;;
+        fixed)   [ "${BASH_REMATCH[1]}" = performance ] && [ "${BASH_REMATCH[2]}" = "${BASH_REMATCH[3]}" ] ;;
+        *) return 1 ;;
+    esac
+}
+cpu_check() {       # one line per machine; returns 1 if any machine is not at CPU_MODE
+    local n s bad=0
+    for n in "${CPU_HOSTS[@]}"; do
+        s=$(cpu_state "$n")
+        if cpu_ok "$s"; then echo "  node${n} OK ${s}"; else echo "  node${n} PROBLEM (want ${CPU_MODE}): ${s:-no answer}"; bad=1; fi
+    done
+    return $bad
+}
+cpu_check_logged() { # label: check, append to BASE/cpu.txt, stop if wrong
+    local out rc
+    out=$(cpu_check); rc=$?
+    printf '== %s %s (want %s)\n%s\n' "$1" "$(date '+%F %T')" "$CPU_MODE" "$out" >> "$BASE/cpu.txt"
+    [ "$rc" = 0 ] && return 0
+    echo "$out"
+    die "the CPU settings are not '${CPU_MODE}' on every machine ($1). Nothing was stopped or deleted for this run. See ${BASE}/cpu.txt"
+}
+cpu_sampler() {     # main PID: every CPU_SAMPLE_SECS "date time label phase node MHz" in BASE/cpu_mhz.txt
+    local l n m
+    while kill -0 "$1" 2> /dev/null; do
+        l=$(cat "$BASE/.cpu_label" 2> /dev/null); l=${l:-none none}
+        for n in "${CPU_HOSTS[@]}"; do
+            m=$(cpu_state "$n" | grep -oE 'mhz=[0-9]+' | cut -d= -f2)
+            echo "$(date '+%F %T') ${l} node${n} ${m:-NA}" >> "$BASE/cpu_mhz.txt"
+        done
+        /bin/sleep "$CPU_SAMPLE_SECS"
+    done
+}
+cpu_mhz_summary() { # run label -> average clock during that run's workload phases
+    awk -v l="$1" '$3 == l && $4 ~ /^workload_/ && $6 ~ /^[0-9]+$/ {
+        if ($5 == "node0") { c += $6; nc++ } else { s += $6; ns++ } }
+        END { printf "cpu_mode=%s servers_mhz=%s client_mhz=%s samples=%d\n", mode,
+              ns ? sprintf("%.0f", s / ns) : "NA", nc ? sprintf("%.0f", c / nc) : "NA", ns + nc }' \
+        mode="$CPU_MODE" "$BASE/cpu_mhz.txt" 2> /dev/null
+}
 
 # IPs are offset by 1: node1 = 10.10.1.2 ... node5 = 10.10.1.6
 node_ip() { echo "10.10.1.$(($1 + 1))"; }
@@ -911,6 +979,7 @@ run_one() {
     OUT="$BASE/size_${SIZE}/${SYSTEM}"
     RECORDS=$(records_for "$SIZE")
     if [ -f "$OUT/DONE" ]; then say "skipping ${SIZE} B ${SYSTEM}: already done"; return 0; fi
+    cpu_check_logged "before ${SIZE} B ${SYSTEM}"
     finish_cleanup
     if [ -d "$OUT" ]; then
         echo ""
@@ -964,11 +1033,14 @@ run_one() {
     phase "save results"
     collect "$OUT/tablestats_end.txt" "${CASS_DIR}/bin/nodetool tablestats ycsb.usertable" || die "tablestats failed"
     analyze finish "$OUT" "$SYSTEM" "${#NODES[@]}" || die "could not finish the results in ${OUT}"
+    cpu_mhz_summary "${SIZE}B_${SYSTEM}" > "$OUT/cpu_mhz.txt"
+    say "CPU during the workloads: $(cat "$OUT/cpu_mhz.txt")"
     stop_nodes "${NODES[@]}"
     save_logs "$OUT/logs"
     phase "done"
     echo "$SYSTEM" > "$BASE/cleanup_pending"
     touch "$OUT/DONE"
+    echo "between none" > "$BASE/.cpu_label"
     finish_cleanup
 }
 
@@ -985,10 +1057,13 @@ load_test() {
     echo "Load test: ${SYSTEM}, ${RECORDS} records x ${SIZE} B, threads: ${LOAD_TEST_THREADS[*]}"
     echo "This STOPS all Cassandra processes on ${NODES[*]/#/node} and DELETES"
     echo "${CASS_DIR}/data and ${CASS_DIR}/logs before each load and at the end."
+    echo "CPU settings (want ${CPU_MODE}):"
+    cpu_check || die "the CPU settings are not '${CPU_MODE}' on every machine. Nothing was changed"
     read -r -p "Continue? (yes/no): " ok
     [ "$ok" = "yes" ] || { echo "Aborted. Nothing was changed."; exit 1; }
     local dir="${RESULT_PREFIX}_loadtest_$1_$(date +%Y%m%d_%H%M%S)"
     mkdir "$dir" || exit 1
+    cpu_check > "$dir/cpu.txt" || die "the CPU settings changed; see ${dir}/cpu.txt"
     echo "threads inserts_per_s encoded_at_end_of_load encoded_final wait_s" > "$dir/loadtest.txt"
     for t in "${LOAD_TEST_THREADS[@]}"; do
         OUT="$dir/threads_$t"; mkdir "$OUT" || die "could not create ${OUT}"
@@ -1026,6 +1101,7 @@ print_settings() {
     echo "load_threads=${LOAD_THREADS} run_threads=${RUN_THREADS} scan_threads=${SCAN_THREADS} memory_gb=${CACHE_GB} load_cl=ALL run_cl=QUORUM marker_byte=on values=ycsb_random"
     echo "warmup_first=${WARMUP_FIRST} step=${WARMUP_STEP} max=${WARMUP_MAX} tolerance_pct=${WARMUP_TOLERANCE} near_zero=${WARMUP_NEAR_ZERO}"
     echo "max_missing_inserts_pct=${MAX_MISSING_INSERTS} min_encoded_pct=${MIN_ENCODED}"
+    echo "cpu_mode=${CPU_MODE}"
     echo "commonworkload=$(md5sum < commonworkload | cut -d' ' -f1)"
 }
 
@@ -1082,6 +1158,8 @@ echo ""
 echo "This STOPS all Cassandra processes on ${NODES[*]/#/node} and DELETES, before and after each run:"
 for s in "${SYSTEMS[@]}"; do use_system "$s"; echo "  ${CASS_DIR}/data and ${CASS_DIR}/logs"; done
 echo "Result folders are never deleted."
+echo "CPU settings (want ${CPU_MODE}, checked again before every run):"
+cpu_check || die "the CPU settings are not '${CPU_MODE}' on every machine. Nothing was changed"
 read -r -p "Continue? (yes/no): " ok
 [ "$ok" = "yes" ] || { echo "Aborted. Nothing was changed."; exit 1; }
 
@@ -1099,6 +1177,11 @@ else
     say "started"
 fi
 echo "Results: ${BASE}/"
+echo "between none" > "$BASE/.cpu_label"
+# Started in a subshell, so it is not a child of this script: the plain "wait" in
+# stop_nodes and snapshot must not wait for it. It stops by itself when this script ends.
+( cpu_sampler $$ > /dev/null 2>&1 & echo $! > "$BASE/.cpu_sampler_pid" )
+trap 'p=$(cat "$BASE/.cpu_sampler_pid" 2> /dev/null); [ -n "$p" ] && { pkill -P "$p" 2> /dev/null; kill "$p" 2> /dev/null; }; rm -f "$BASE/.cpu_sampler_pid"' EXIT
 
 for size in "${SIZES[@]}"; do
     for s in "${SYSTEMS[@]}"; do run_one "$size" "$s"; done
@@ -1110,4 +1193,6 @@ for size in "${SIZES[@]}"; do
     fi
 done
 finish_cleanup
+out=$(cpu_check) || say "WARNING: the CPU settings changed at the end (see ${BASE}/cpu.txt)"
+printf '== after all runs %s (want %s)\n%s\n' "$(date '+%F %T')" "$CPU_MODE" "$out" >> "$BASE/cpu.txt"
 say "ALL RUNS DONE. Tables: ${BASE}/summary.txt and ${BASE}/summary.csv"

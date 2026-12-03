@@ -511,6 +511,13 @@ check_settings() {
     done
     [ -x "$YCSB" ] && [ -f commonworkload ] || die "run this from the YCSB folder"
     [[ "$RUN_THREADS" =~ ^[1-9][0-9]*$ && "$SCAN_THREADS" =~ ^[1-9][0-9]*$ ]] || die "RUN_THREADS and SCAN_THREADS must be positive numbers"
+    # YCSB reads recordcount (load), insertcount and operationcount as a 32-bit int.
+    local size n max=2147483647
+    for size in "${SIZES[@]}"; do
+        n=$(( $(records_for "$size") + MEASURE_OPS ))
+        [ "$n" -le "$max" ] || die "${size} B: $(records_for "$size") records + ${MEASURE_OPS} operations = ${n} is more than YCSB can count (${max}, a 32-bit int). Use a larger size or a smaller DB_BYTES"
+    done
+    [ "$LOAD_TEST_RECORDS" -le "$max" ] && [ "$WARMUP_MAX" -le "$max" ] || die "LOAD_TEST_RECORDS and WARMUP_MAX must be at most ${max} (YCSB counts with a 32-bit int)"
     grep -qE '^[[:space:]]*fieldcount=1[[:space:]]*$' commonworkload || die "commonworkload must have fieldcount=1"
     grep -qE '^[[:space:]]*valuepool\.file' commonworkload && die "commonworkload sets valuepool.file, so fieldlength would be ignored"
     command -v python3 > /dev/null || die "python3 missing on this node"

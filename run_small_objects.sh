@@ -67,8 +67,8 @@ WORKLOADS=(B D E A F C)
 # -- Warmup (same rules for both systems) ---------------------------------------
 WARMUP_FIRST=20000000               # first batch
 WARMUP_STEP=5000000                 # then batches of this size
-WARMUP_MAX=60000000                 # stop the run if not settled by this many reads
-WARMUP_TOLERANCE=5                  # last 3 batches within this % of each other ...
+WARMUP_MAX=150000000                # stop the run if not settled by this many reads
+WARMUP_TOLERANCE=10                 # average of last 4 batches within this % of the 4 before ...
 WARMUP_NEAR_ZERO=200                # ... or all at or below this many disk bytes per read
 
 # -- Checks and pauses --------------------------------------------------------
@@ -914,10 +914,12 @@ warmup() {
         n=$((n + 1)); total=$((total + WARMUP_STEP))
         warmup_batch "$n" "$WARMUP_STEP"
         rates+=("$DISK_PER_READ")
-        [ "${#rates[@]}" -lt 3 ] && continue
-        if printf '%s\n' "${rates[@]: -3}" | awk -v tol="$WARMUP_TOLERANCE" -v zero="$WARMUP_NEAR_ZERO" '
-                NR == 1 {min = max = $1} $1 < min {min = $1} $1 > max {max = $1}
-                END {exit !(max <= zero || (max - min) * 100 <= tol * max)}'; then
+        [ "${#rates[@]}" -lt 8 ] && continue
+        if printf '%s\n' "${rates[@]: -8}" | awk -v tol="$WARMUP_TOLERANCE" -v zero="$WARMUP_NEAR_ZERO" '
+                {v[NR] = $1; if ($1 > max) max = $1}
+                END {for (i = 1; i <= 4; i++) {a += v[i]; b += v[i+4]}; a /= 4; b /= 4
+                     hi = (a > b ? a : b)
+                     exit !(max <= zero || (a > b ? a - b : b - a) * 100 <= tol * hi)}'; then
             say "warmup settled after ${total} reads"
             return 0
         fi

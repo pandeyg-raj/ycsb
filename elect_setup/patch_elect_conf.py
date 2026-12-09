@@ -24,6 +24,11 @@ SET = {
     "cold_tier_ip": "10.10.1.7",
     "cold_tier_port": "8000",
     "user_name": "rzp5412",                     # used by ELECT's recovery to rsync between nodes
+    # Keep parity on the data nodes. With migration on and target_storage_saving > 0.45, ELECT
+    # uploads all parity to the cold tier (ECMessageVerbHandler), but its parity request handler
+    # only looks for parity locally (the cold-tier download is commented out in
+    # ECRequestParityVerbHandler), so every recovery fails, e.g. for scans.
+    "enable_migration": "false",
     # A. shared settings, LEAST's values
     "memtable_allocation_type": "offheap_objects",
     "concurrent_reads": "32",

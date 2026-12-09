@@ -1,7 +1,8 @@
-// Creates ELECT's YCSB keyspace and tables, compression OFF.
-// Same table options as the LEAST and Cassandra tables (caching off, read_repair NONE,
-// compression disabled, as in create_table_*_compr_off), plus what ELECT needs:
-// its own table name usertable0 and leveled compaction with 4 MB SSTables (ELECT's README).
+// Creates ELECT's YCSB keyspace and tables.
+// Table setup as in ELECT's own scripts (scripts/run/start-client.sh): keyspace ycsb with RF=3,
+// table usertable0, leveled compaction (4 MB SSTables, fanout 10, as in ELECT's README) and
+// compression off. Plus caching off and read_repair NONE, as on the LEAST and Cassandra tables.
+// create_table_ec_lcs4_compr_off and create_table_rep_lcs4_compr_off use the same options.
 // ELECT creates usertable1 and usertable2 itself, with default options, when usertable0
 // is created, so they are altered to the same options afterwards.
 // Exits with 1 if any statement fails.

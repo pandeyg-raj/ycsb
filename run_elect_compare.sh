@@ -520,7 +520,7 @@ start_cmd() {
 
 # ELECT's cold tier: stop, empty, start, check that a data node can reach it.
 reset_cold_tier() {
-    ssh -n "${SSH_USER}@${COLD_TIER_IP}" "pkill -f '[O]SSServer'; sleep 2; rm -rf ${COLD_TIER_DIR}/data && mkdir -p ${COLD_TIER_DIR}/data && cd ${COLD_TIER_DIR} && (nohup java OSSServer ${COLD_TIER_PORT} > coldStorage.log 2>&1 < /dev/null &); sleep 3; grep -q 'Server started' coldStorage.log" \
+    ssh -n "${SSH_USER}@${COLD_TIER_IP}" "pkill -f '^java OSSServer'; sleep 2; rm -rf ${COLD_TIER_DIR}/data && mkdir -p ${COLD_TIER_DIR}/data && cd ${COLD_TIER_DIR} && (nohup java OSSServer ${COLD_TIER_PORT} > coldStorage.log 2>&1 < /dev/null &); sleep 3; grep -q 'Server started' coldStorage.log" \
         || die "could not restart the cold tier on ${COLD_TIER_IP}"
     remote 1 "timeout 5 bash -c '</dev/tcp/${COLD_TIER_IP}/${COLD_TIER_PORT}'" || die "node1 cannot reach the cold tier ${COLD_TIER_IP}:${COLD_TIER_PORT}"
     say "cold tier on ${COLD_TIER_IP}:${COLD_TIER_PORT} restarted and empty"

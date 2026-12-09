@@ -120,6 +120,7 @@ CQLSH=/mydata/cassandra/bin/cqlsh   # on node0; ELECT's own cqlsh lacks the Pyth
 COMPACTION_MBPS=64
 MAX_SETTLE_HOURS=24                 # stop if compaction/coding is not done by then
 ELECT_CODING_STABLE_POLLS=6         # coding runs in bursts about once a minute
+IDLE_POLLS=10                       # compaction counts as done when idle this long (see wait_for_compaction)
 # CPU power settings on node0-node5, checked before every run (both systems use the same):
 #   default = schedutil governor, C1E and C6 enabled (the machines' normal settings)
 #   fixed   = performance governor, C1E and C6 disabled (cpu_fixed.sh on)
@@ -877,15 +878,19 @@ wait_for_compaction() {
         return 0
     fi
     for node in "${NODES[@]}"; do
-        stable=0; prev=-1; failures=0
+        stable=0; prev=-1; failures=0; idle=0; prev_pending=-1
         while [ "$stable" -lt "$needed" ]; do
-            pending=$(remote "$node" "${CASS_DIR}/bin/nodetool compactionstats 2>/dev/null | awk '/pending tasks/{print \$NF}'")
+            cs=$(remote "$node" "${CASS_DIR}/bin/nodetool compactionstats 2>/dev/null")
+            pending=$(echo "$cs" | awk '/pending tasks/{print $NF}')
+            active=$(echo "$cs" | grep -cE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
             hist=$(remote "$node" "${CASS_DIR}/bin/nodetool compactionhistory 2>/dev/null | awk '\$2==\"ycsb\"' | wc -l")
             if [[ "$pending" =~ ^[0-9]+$ ]]; then failures=0; else failures=$((failures + 1)); fi
             [ "$failures" -ge 10 ] && die "cannot read compactionstats on node${node}"
             if [ "$pending" = "0" ] && [ "$hist" = "$prev" ]; then stable=$((stable + 1)); else stable=0; fi
-            prev="$hist"
-            echo "  node${node}: pending=${pending:-?} ycsb_compactions=${hist} stable=${stable}/${needed}"
+            if [ "$active" = "0" ] && [ "$pending" = "$prev_pending" ] && [ "$hist" = "$prev" ]; then idle=$((idle + 1)); else idle=0; fi
+            [ "$idle" -ge "$IDLE_POLLS" ] && { echo "  node${node}: idle with ${pending} tasks pending that never run (ELECT: coded SSTables)"; stable=$needed; }
+            prev="$hist"; prev_pending="$pending"
+            echo "  node${node}: pending=${pending:-?} running=${active} ycsb_compactions=${hist} stable=${stable}/${needed} idle=${idle}/${IDLE_POLLS}"
             [ "$(date +%s)" -lt "$deadline" ] || die "compaction not done after ${MAX_SETTLE_HOURS} h (node${node}: pending=${pending})"
             [ "$stable" -lt "$needed" ] && sleep "$POLL_SECS"
         done

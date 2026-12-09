@@ -119,8 +119,8 @@ CQLSH=/mydata/cassandra/bin/cqlsh   # on node0; ELECT's own cqlsh lacks the Pyth
 # then goes back to COMPACTION_MBPS (the configured 64 MiB/s) before the warmup.
 COMPACTION_MBPS=64
 MAX_SETTLE_HOURS=24                 # stop if compaction/coding is not done by then
-ELECT_CODING_STABLE_POLLS=6         # coding runs in bursts about once a minute
-IDLE_POLLS=10                       # compaction counts as done when idle this long (see wait_for_compaction)
+ELECT_CODING_STABLE_POLLS=20        # about 10 min without change; coding runs in bursts
+IDLE_POLLS=40                       # rounds (about 30 min): compaction counts as done when idle this long
 # CPU power settings on node0-node5, checked before every run (both systems use the same):
 #   default = schedutil governor, C1E and C6 enabled (the machines' normal settings)
 #   fixed   = performance governor, C1E and C6 disabled (cpu_fixed.sh on)
@@ -871,31 +871,46 @@ restart_with_limit() {
 }
 
 wait_for_compaction() {
-    local needed=3 node stable prev pending hist failures deadline=$(( $(date +%s) + MAX_SETTLE_HOURS * 3600 ))
+    # All nodes are checked in each round. Done when, on every node, nothing is running and
+    # pending and the compaction history did not change:
+    #   - for 3 rounds with pending=0 on every node (Cassandra, LEAST), or
+    #   - for IDLE_POLLS rounds with tasks still pending (ELECT: its coded primary SSTables
+    #     are never compacted, LeveledManifest.getCandidatesForELECT).
+    local needed=3 node cs p a h state prev="" zero busy ok rz=0 ri=0 failures=0
+    local deadline=$(( $(date +%s) + MAX_SETTLE_HOURS * 3600 ))
     if [ "$TEST_MODE" = "yes" ]; then
         echo "--- TEST MODE: skipping the compaction wait, waiting ${TEST_WAIT_SECS}s ---"
         sleep "$TEST_WAIT_SECS"
         return 0
     fi
-    for node in "${NODES[@]}"; do
-        stable=0; prev=-1; failures=0; idle=0; prev_pending=-1
-        while [ "$stable" -lt "$needed" ]; do
+    while true; do
+        state=""; zero=1; busy=0; ok=1
+        for node in "${NODES[@]}"; do
             cs=$(remote "$node" "${CASS_DIR}/bin/nodetool compactionstats 2>/dev/null")
-            pending=$(echo "$cs" | awk '/pending tasks/{print $NF}')
-            active=$(echo "$cs" | grep -cE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
-            hist=$(remote "$node" "${CASS_DIR}/bin/nodetool compactionhistory 2>/dev/null | awk '\$2==\"ycsb\"' | wc -l")
-            if [[ "$pending" =~ ^[0-9]+$ ]]; then failures=0; else failures=$((failures + 1)); fi
-            [ "$failures" -ge 10 ] && die "cannot read compactionstats on node${node}"
-            if [ "$pending" = "0" ] && [ "$hist" = "$prev" ]; then stable=$((stable + 1)); else stable=0; fi
-            if [ "$active" = "0" ] && [ "$pending" = "$prev_pending" ] && [ "$hist" = "$prev" ]; then idle=$((idle + 1)); else idle=0; fi
-            [ "$idle" -ge "$IDLE_POLLS" ] && { echo "  node${node}: idle with ${pending} tasks pending that never run (ELECT: coded SSTables)"; stable=$needed; }
-            prev="$hist"; prev_pending="$pending"
-            echo "  node${node}: pending=${pending:-?} running=${active} ycsb_compactions=${hist} stable=${stable}/${needed} idle=${idle}/${IDLE_POLLS}"
-            [ "$(date +%s)" -lt "$deadline" ] || die "compaction not done after ${MAX_SETTLE_HOURS} h (node${node}: pending=${pending})"
-            [ "$stable" -lt "$needed" ] && sleep "$POLL_SECS"
+            p=$(echo "$cs" | awk '/pending tasks/{print $NF}')
+            a=$(echo "$cs" | grep -cE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+            h=$(remote "$node" "${CASS_DIR}/bin/nodetool compactionhistory 2>/dev/null | awk '\$2==\"ycsb\"' | wc -l")
+            [[ "$p" =~ ^[0-9]+$ && "$h" =~ ^[0-9]+$ ]] || ok=0
+            [ "$p" = 0 ] || zero=0
+            [ "$a" = 0 ] || busy=1
+            state="${state} n${node}:${p:-?}/${h:-?}"
         done
+        if [ "$ok" = 1 ]; then failures=0; else failures=$((failures + 1)); [ "$failures" -ge 10 ] && die "cannot read compactionstats"; fi
+        if [ "$ok" = 1 ] && [ "$busy" = 0 ] && [ "$state" = "$prev" ]; then
+            ri=$((ri + 1)); [ "$zero" = 1 ] && rz=$((rz + 1)) || rz=0
+        else
+            ri=0; rz=0
+        fi
+        prev=$state
+        echo "  compaction (pending/history):${state} running=${busy} done_at_0=${rz}/${needed} idle=${ri}/${IDLE_POLLS}"
+        [ "$rz" -ge "$needed" ] && return 0
+        if [ "$ri" -ge "$IDLE_POLLS" ]; then
+            say "compaction idle for ${IDLE_POLLS} rounds with tasks still pending (pending/history:${state})"
+            return 0
+        fi
+        [ "$(date +%s)" -lt "$deadline" ] || die "compaction not done after ${MAX_SETTLE_HOURS} h (pending/history:${state})"
+        sleep "$POLL_SECS"
     done
-    return 0
 }
 
 encodings_now() {   # total over all nodes, or nothing if a node did not answer

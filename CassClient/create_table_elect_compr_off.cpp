@@ -74,7 +74,8 @@ int main() {
                        std::string("CREATE TABLE IF NOT EXISTS ycsb.usertable0 ("
                                    "y_id varchar, field0 varchar, PRIMARY KEY (y_id))") + OPTIONS,
                        "create table ycsb.usertable0");
-        sleep(10);
+        // give ELECT time to create usertable1/2 before the first ALTER
+        sleep(30);
         ok = ok && alter_with_retry(session, "usertable1");
         ok = ok && alter_with_retry(session, "usertable2");
         sleep(5);

@@ -61,7 +61,7 @@ START_elect=bin/elect
 YAML_elect=elect.yaml
 
 DIR_cassandra=/mydata/baseBranch
-SHA_cassandra=d1ae211de9adb78e598ec68e66a8af869a7eaea6
+SHA_cassandra=b180d84a1311b8536fe2212d1902050b403325c1
 TABLE_BIN_cassandra=create_table_rep_lcs4_compr_off
 RF_cassandra=3
 TABLE_cassandra=usertable
@@ -845,7 +845,7 @@ check_running_build() {
         sha=$(remote "$node" "${CASS_DIR}/bin/nodetool version -v 2>/dev/null | awk '/GitSHA/{print \$NF}'")
         echo "node${node} GitSHA=${sha}" >> "${OUT}/running_build.txt"
         [ "${sha%-dirty}" = "$EXPECTED_SHA" ] || \
-            die "node${node} runs '${sha}', expected ${EXPECTED_SHA}. Rebuild ${CASS_DIR} with: ant clean && ant"
+            die "node${node} runs '${sha}', expected ${EXPECTED_SHA}. Rebuild ${CASS_DIR} with: ant clean && ant jar"
     done
     echo "  all nodes run ${EXPECTED_SHA:0:10}"
 }

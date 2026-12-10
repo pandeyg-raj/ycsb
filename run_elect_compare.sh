@@ -61,7 +61,7 @@ START_elect=bin/elect
 YAML_elect=elect.yaml
 
 DIR_cassandra=/mydata/baseBranch
-SHA_cassandra=56a7c3f76bd6220336272b9bea369497f99ac3ed
+SHA_cassandra=d1ae211de9adb78e598ec68e66a8af869a7eaea6
 TABLE_BIN_cassandra=create_table_rep_lcs4_compr_off
 RF_cassandra=3
 TABLE_cassandra=usertable

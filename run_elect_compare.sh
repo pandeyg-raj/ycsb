@@ -17,7 +17,8 @@
 #   2. start the build, create the tables, check the running build and the RF
 #   3. load (CL=ALL, no memory limit); failed inserts are retried
 #   4. wait until the background work after the load is done (compaction unthrottled
-#      during this wait only; LEAST: encoding; ELECT: coding); save storage
+#      during this wait only; LEAST: encoding; ELECT: coding, which only starts
+#      initial_delay MINUTES after ELECT started); save storage
 #   5. drain, stop, clear the page cache, start with the 32 GB limit. ELECT keeps its
 #      erasure-coding bookkeeping only in memory, so before the drain it is saved
 #      ("nodetool coldStartup backup") and after the restart loaded again
@@ -90,6 +91,11 @@ ELECT_SSTABLE_MB=4
 ELECT_FANOUT=10
 ELECT_KEY_LENGTH=24                 # commonworkload keylength
 ELECT_COLDSTARTUP_WAIT=10           # s after coldStartup backup (copyDB.sh), 5 after reload
+# initial_delay is in MINUTES: ELECT starts its coding tasks that long after it starts
+# (CassandraDaemon: scheduleWithFixedDelay(..., initial_delay, 1, TimeUnit.MINUTES)).
+# The coding check waits for it, plus this margin, and then for the first parity files.
+ELECT_CODING_START_MARGIN_MIN=10
+ELECT_CODING_FIRST_PARITY_HOURS=2   # stop if no parity files appear this long after the delay
 
 # -- Workload -----------------------------------------------------------------
 SIZES=(10000)                       # value size in bytes (one size)
@@ -910,6 +916,8 @@ fresh_start() {
         wait_un "$node"
     done
     wait_cluster_ready
+    # every ELECT node has started by now: its coding begins initial_delay minutes later
+    [ "$SYSTEM" = "elect" ] && date +%s > "$OUT/elect_started_at"
     check_running_build
     "${BIN_DIR}/${TABLE_BIN}" > "${OUT}/create_table.log" 2>&1 < /dev/null || die "create table failed. See ${OUT}/create_table.log"
     check_rf
@@ -1018,10 +1026,28 @@ elect_coding_state() {
 
 wait_for_elect_coding() {
     local prev="" stable=0 failures=0 now deadline=$(( $(date +%s) + MAX_SETTLE_HOURS * 3600 ))
+    local delay_min started coding_at left first_parity_by
+    # 1. ELECT starts coding initial_delay minutes after it started (see ELECT_CODING_START_MARGIN_MIN)
+    delay_min=$(elect_size_settings | grep -oE 'initial_delay=[0-9]+' | cut -d= -f2)
+    started=$(cat "$OUT/elect_started_at" 2> /dev/null)
+    [[ "$delay_min" =~ ^[0-9]+$ && "$started" =~ ^[0-9]+$ ]] || die "cannot tell when ELECT's coding starts (initial_delay '${delay_min}', ${OUT}/elect_started_at '${started}')"
+    coding_at=$((started + (delay_min + ELECT_CODING_START_MARGIN_MIN) * 60))
+    say "ELECT starts coding ${delay_min} min after its start; waiting until $(date -d "@${coding_at}" '+%F %T') (+${ELECT_CODING_START_MARGIN_MIN} min margin)"
+    while left=$((coding_at - $(date +%s))); [ "$left" -gt 0 ]; do
+        echo "  waiting for ELECT's coding to start: $((left / 60)) min left"
+        sleep $(( left < 600 ? left : 600 ))
+    done
+    first_parity_by=$(( $(date +%s) + ELECT_CODING_FIRST_PARITY_HOURS * 3600 ))
+    # 2. done when parity files exist and nothing changed for ELECT_CODING_STABLE_POLLS polls
     while [ "$stable" -lt "$ELECT_CODING_STABLE_POLLS" ]; do
         if now=$(elect_coding_state) && [ -n "$now" ]; then
             failures=0
             if [ "$now" = "$prev" ]; then stable=$((stable + 1)); else stable=0; fi
+            # no parity yet: not done (except in test mode, where there may be too little data)
+            if [ "${now% *}" = 0 ] && [ "$TEST_MODE" != "yes" ]; then
+                stable=0
+                [ "$(date +%s)" -lt "$first_parity_by" ] || die "ELECT wrote no parity files ${ELECT_CODING_FIRST_PARITY_HOURS} h after its coding should have started"
+            fi
             prev=$now
             echo "  ELECT coding: parity_files=${now% *} replica_tree_bytes=${now#* } stable=${stable}/${ELECT_CODING_STABLE_POLLS}"
         else

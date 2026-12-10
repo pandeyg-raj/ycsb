@@ -26,7 +26,10 @@
 #      (32 GB - 8 GB heap) / bytes per copy, at most the record count, at least 1M
 #   7. B -> D (latest) -> A -> F (RMW) -> C -> E (scan), one after another with
 #      no reload, restart or wait in between. E runs last because ELECT's scans
-#      rebuild coded data back into full copies (online recovery)
+#      rebuild coded data back into full copies (online recovery). E stops after
+#      E_MAX_SECS (YCSB maxexecutiontime) and reports the scans it finished.
+#      ELECT only: after E, E_ONE = E again with reads at CL ONE (ELECT's own
+#      setting), reported separately; it runs on the data E left behind
 #   8. scan check: YCSB-style scans compared with scans bounded to one token range
 #   9. save results and logs, stop, delete this build's data/ and logs/
 #
@@ -99,7 +102,13 @@ RUN_THREADS=8                       # warmup, B, D, A, F and C
 SCAN_THREADS=2                      # E only: each scan reads many rows, so use fewer threads
 DEFAULT_LOAD_THREADS=32
 WORKLOADS=(B D A F C E)             # E last (see above)
+# E stops after this long and reports the scans it finished (all systems; YCSB's
+# maxexecutiontime). ELECT's QUORUM scans rebuild whole coded SSTables, which could
+# take days; Cassandra and LEAST are expected to finish all scans well before this.
+E_MAX_SECS=21600                    # 6 h
+ELECT_EXTRA_E_ONE=yes               # ELECT only: E again at CL ONE after E (E_ONE)
 SCAN_CHECK_SAMPLES=50               # step 8
+SCAN_CHECK_TIMEOUT=120              # s per cqlsh query (ELECT's QUORUM scans can wait on recovery)
 
 # -- Warmup (as in the paper's scripts) ----------------------------------------
 # reads = (CACHE_GB - HEAP_GB) GiB / bytes per copy, at most the record count, at least
@@ -154,9 +163,11 @@ import csv, glob, json, os, re, sys
 from array import array
 
 ORDER = ["B", "D", "A", "F", "C", "E"]
+EXTRA = {"elect": ["E_ONE"]}           # ELECT only, when ELECT_EXTRA_E_ONE=yes
 NAMES = {"B": "95% read, 5% update", "D": "95% read latest, 5% insert",
          "E": "95% scan, 5% insert", "A": "50% read, 50% update",
-         "F": "50% read, 50% read-modify-write", "C": "100% read"}
+         "F": "50% read, 50% read-modify-write", "C": "100% read",
+         "E_ONE": "ELECT only: E again with reads at CL ONE, after E"}
 
 
 def snap(path):
@@ -221,7 +232,7 @@ def workload(outdir, system, name, ops, nodes):
     n = {op: len(v) for op, v in lat.items()}
     count = lambda *k: sum(n.get(x, 0) for x in k)
     allowed = {"B": ("READ", "INSERT", "UPDATE"), "A": ("READ", "INSERT", "UPDATE"),
-               "D": ("READ", "INSERT"), "E": ("SCAN", "INSERT"), "C": ("READ",),
+               "D": ("READ", "INSERT"), "E": ("SCAN", "INSERT"), "E_ONE": ("SCAN", "INSERT"), "C": ("READ",),
                "F": ("READ", "UPDATE", "READ-MODIFY-WRITE")}[name]
     # Failed operations are reported, but do not stop the script.
     requests = [op for op in allowed if op != "READ-MODIFY-WRITE"]
@@ -326,9 +337,13 @@ def disk_bytes(path):
 
 def finish(outdir, system, nodes):
     nodes = int(nodes)
-    res = {w: json.load(open(os.path.join(outdir, f"{w}.json"))) for w in ORDER}
+    names = ORDER + [w for w in EXTRA.get(system, []) if os.path.exists(os.path.join(outdir, f"{w}.json"))]
+    res = {w: json.load(open(os.path.join(outdir, f"{w}.json"))) for w in names}
     out = {"system": system, "warnings": [], "metrics": {}}
-    for tag, label in (("after_load", "after load"), ("before_E", "before E"), ("end", "after E")):
+    tags = [("after_load", "after load"), ("before_E", "before E"), ("after_E", "after E")]
+    if "E_ONE" in res:
+        tags.append(("end", "after E_ONE"))
+    for tag, label in tags:
         v = live_bytes(os.path.join(outdir, f"tablestats_{tag}.txt"))
         if not v:
             sys.exit(f"storage numbers missing in tablestats_{tag}.txt")
@@ -381,7 +396,7 @@ def table(base):
         r = json.load(open(os.path.join(d, "run.json")))
         data[s, "run"] = r["metrics"]
         notes += [f"WARNING ({s}): {x}" for x in r["warnings"]]
-        for w in ORDER:
+        for w in ORDER + [x for x in EXTRA.get(s, []) if os.path.exists(os.path.join(d, f"{x}.json"))]:
             j = json.load(open(os.path.join(d, f"{w}.json")))
             data[s, w] = j["metrics"]
             notes += [f"WARNING ({s} {w}): {x}" for x in j["warnings"]]
@@ -389,7 +404,7 @@ def table(base):
     ch = lambda a, b: f"{(b - a) / a * 100:+.1f}%" if a and b is not None else "-"
     lines = ["=== 10 KB, 7M records: ELECT vs Cassandra vs LEAST ===",
              "(L vs C = LEAST relative to Cassandra, L vs E = LEAST relative to ELECT)"]
-    for part in ORDER + ["run"]:
+    for part in ORDER + ["E_ONE", "run"]:
         cols = [data.get((s, part)) or {} for s in systems]
         if not any(cols):
             continue
@@ -409,6 +424,8 @@ def table(base):
               "Throughput includes failed operations; successful ops/s does not (not shown for F).",
               "Failed operations are left out of their own latency numbers, so check the failures too.",
               "E uses its own thread count (scan_threads in settings.txt) and runs last.",
+              "E stops after e_max_secs (settings.txt): if fewer scans than expected finished, see the warnings.",
+              "E_ONE (ELECT only): E again with reads at CL ONE, ELECT's own setting, run after E on the data E left.",
               "F does 2 requests for each RMW, so do not compare its throughput with the other workloads.",
               "Workloads run one after another on the same data, so compare systems within a workload.",
               "Load uses CL=ALL: 3 acknowledgments for Cassandra and ELECT, 5 for LEAST. It is not a fair insert test.",
@@ -908,6 +925,12 @@ restart_with_limit() {
             vmtouch -e data/ > /dev/null 2>&1 && \
             $(start_cmd | sed 's/^cd [^&]*&& //')" || die "could not restart node${node} with the ${CACHE_GB} GB limit"
         wait_un "$node"
+        # ELECT: load its saved coding bookkeeping right away, before its coding tasks
+        # start (initial_delay after the start)
+        if [ "$SYSTEM" = "elect" ]; then
+            remote "$node" "${CASS_DIR}/bin/nodetool coldStartup reload" >> "$OUT/coldstartup_reload.txt" 2>&1 \
+                || die "node${node}: coldStartup reload failed. See $OUT/coldstartup_reload.txt"
+        fi
         [ "$(remote "$node" "cat ${CGROUP}/memory.max")" = "$bytes" ] || die "node${node}: memory.max is not ${bytes}"
         remote "$node" "for p in \$(pgrep -f '[C]assandraDaemon'); do grep -qF '/${CGROUP##*/}' /proc/\$p/cgroup && exit 0; done; exit 1" \
             || die "node${node}: Cassandra is not inside the ${CGROUP##*/} cgroup"
@@ -1042,10 +1065,10 @@ T = sorted(int(x) for x in sys.stdin.read().split())
 for _ in range(int(sys.argv[1])):
     t = random.randint(-2**63 + 1, 2**63 - 1)
     print(t, next((x for x in T if x >= t), 2**63 - 1))' "$SCAN_CHECK_SAMPLES") || die "could not make the scan check samples"
-    echo "# ${n} ring tokens, ${SCAN_CHECK_SAMPLES} samples, CL=QUORUM, LIMIT ${MAX_SCAN_LENGTH}" > "$f"
+    echo "# ${n} ring tokens, ${SCAN_CHECK_SAMPLES} samples, CL=QUORUM, LIMIT ${MAX_SCAN_LENGTH}, timeout ${SCAN_CHECK_TIMEOUT} s per query" > "$f"
     while read -r t b; do
-        exp=$("$CQLSH" "$(node_ip 1)" --request-timeout=600 -e "CONSISTENCY QUORUM; SELECT y_id FROM ycsb.${TABLE} WHERE token(y_id) >= ${t} AND token(y_id) <= ${b} LIMIT ${MAX_SCAN_LENGTH};" 2>/dev/null < /dev/null | grep -oE 'user[0-9]+')
-        act=$("$CQLSH" "$(node_ip 1)" --request-timeout=600 -e "CONSISTENCY QUORUM; SELECT y_id FROM ycsb.${TABLE} WHERE token(y_id) >= ${t} LIMIT ${MAX_SCAN_LENGTH};" 2>/dev/null < /dev/null | grep -oE 'user[0-9]+')
+        exp=$("$CQLSH" "$(node_ip 1)" --request-timeout="${SCAN_CHECK_TIMEOUT}" -e "CONSISTENCY QUORUM; SELECT y_id FROM ycsb.${TABLE} WHERE token(y_id) >= ${t} AND token(y_id) <= ${b} LIMIT ${MAX_SCAN_LENGTH};" 2>/dev/null < /dev/null | grep -oE 'user[0-9]+')
+        act=$("$CQLSH" "$(node_ip 1)" --request-timeout="${SCAN_CHECK_TIMEOUT}" -e "CONSISTENCY QUORUM; SELECT y_id FROM ycsb.${TABLE} WHERE token(y_id) >= ${t} LIMIT ${MAX_SCAN_LENGTH};" 2>/dev/null < /dev/null | grep -oE 'user[0-9]+')
         ne=$(echo "$exp" | grep -c user)
         if [ -z "$act" ] || [ "$ne" = 0 ]; then none=$((none + 1)); echo "start=${t} end=${b}: no result" >> "$f"
         elif [ "$(echo "$act" | head -"$ne")" = "$exp" ]; then ok=$((ok + 1))
@@ -1152,8 +1175,8 @@ warmup() {
     warmup_batch 1 "$n"
 }
 
-run_workload() {    # B D A F C or E
-    local w=$1 p="${OUT}/$1" ops=$MEASURE_OPS threads=$RUN_THREADS mix dist=uniform extra=()
+run_workload() {    # B D A F C E or E_ONE
+    local w=$1 p="${OUT}/$1" ops=$MEASURE_OPS threads=$RUN_THREADS mix dist=uniform extra=() read_cl=QUORUM
     local rc_total=$RECORDS
     case "$w" in        # read update insert scan rmw
         B) mix=(0.95 0.05 0 0 0) ;;
@@ -1161,7 +1184,10 @@ run_workload() {    # B D A F C or E
         # E inserts after every key D could have used, and scans start at the loaded keys.
         # (E runs last here; D's inserts are the only new keys before it.)
         E) mix=(0 0 0.05 0.95 0); ops=$SCAN_OPS; threads=$SCAN_THREADS
-           rc_total=$((RECORDS + MEASURE_OPS)); extra=(-p insertcount="$RECORDS") ;;
+           rc_total=$((RECORDS + MEASURE_OPS)); extra=(-p insertcount="$RECORDS" -p maxexecutiontime="$E_MAX_SECS") ;;
+        # Same as E, reads at ONE. Its inserts start after the keys E could insert.
+        E_ONE) mix=(0 0 0.05 0.95 0); ops=$SCAN_OPS; threads=$SCAN_THREADS; read_cl=ONE
+           rc_total=$((RECORDS + MEASURE_OPS + SCAN_OPS)); extra=(-p insertcount="$RECORDS" -p maxexecutiontime="$E_MAX_SECS") ;;
         A) mix=(0.5 0.5 0 0 0) ;;
         F) mix=(0.5 0 0 0 0.5) ;;
         C) mix=(1.0 0 0 0 0) ;;
@@ -1174,7 +1200,7 @@ run_workload() {    # B D A F C or E
         -p readproportion="${mix[0]}" -p updateproportion="${mix[1]}" -p insertproportion="${mix[2]}" \
         -p scanproportion="${mix[3]}" -p readmodifywriteproportion="${mix[4]}" \
         -p requestdistribution="$dist" -p maxscanlength="$MAX_SCAN_LENGTH" -p scanlengthdistribution=uniform \
-        -p cassandra.writeconsistencylevel=QUORUM -p cassandra.readconsistencylevel=QUORUM \
+        -p cassandra.writeconsistencylevel=QUORUM -p cassandra.readconsistencylevel="$read_cl" \
         -p measurementtype=raw -p measurement.raw.output_file="${p}.scr" > "${p}.log" 2>&1 \
         || die "workload $w failed. See ${p}.log"
     snapshot "${p}.after"
@@ -1270,14 +1296,11 @@ run_one() {
         # Its maps go to <start folder>/data/inMemoryData/ (ECNetutils.getInMemoryDataDir)
         collect "$OUT/coldstartup_backup.txt" "${CASS_DIR}/bin/nodetool coldStartup backup" || die "coldStartup backup failed. See $OUT/coldstartup_backup.txt"
         sleep "$ELECT_COLDSTARTUP_WAIT"
-        collect "$OUT/inmemory_files.txt" "ls -l ${CASS_DIR}/data/inMemoryData/ && test -s ${CASS_DIR}/data/inMemoryData/globalStripIdToECMetadataMap"             || die "ELECT's coldStartup backup did not write data/inMemoryData/ (see $OUT/inmemory_files.txt)"
+        collect "$OUT/inmemory_files.txt" "ls -l ${CASS_DIR}/data/inMemoryData/ && test -s ${CASS_DIR}/data/inMemoryData/globalStripIdToECMetadataMap" \
+            || die "ELECT's coldStartup backup did not write data/inMemoryData/ (see $OUT/inmemory_files.txt)"
     fi
     collect "$OUT/drain.txt" "${CASS_DIR}/bin/nodetool drain" || die "drain failed. See $OUT/drain.txt"
-    restart_with_limit
-    if [ "$SYSTEM" = "elect" ]; then
-        collect "$OUT/coldstartup_reload.txt" "${CASS_DIR}/bin/nodetool coldStartup reload" || die "coldStartup reload failed. See $OUT/coldstartup_reload.txt"
-        sleep 5
-    fi
+    restart_with_limit      # ELECT: also coldStartup reload on each node
     check_running_build
     phase "warmup"
     warmup
@@ -1286,7 +1309,12 @@ run_one() {
         [ "$w" = E ] && save_storage before_E
         phase "workload $w"
         run_workload "$w"
+        [ "$w" = E ] && save_storage after_E
     done
+    if [ "$SYSTEM" = "elect" ] && [ "$ELECT_EXTRA_E_ONE" = "yes" ]; then
+        phase "workload E_ONE"
+        run_workload E_ONE
+    fi
     phase "scan check"
     scan_check
     phase "save results"
@@ -1377,7 +1405,7 @@ status_main() {     # [result folder]
                         total=$(grep -oE "^warmup_${sys}=[0-9]+" "$b/settings.txt" | cut -d= -f2)
                         [ -f "$out/warmup_1.log" ] && detail=$(ycsb_progress "$out/warmup_1.log" "$total") ;;
                     "workload "*)
-                        w=${phase#workload }; total=$ops; [ "$w" = E ] && total=$scan_ops
+                        w=${phase#workload }; total=$ops; [ "$w" = E ] || [ "$w" = E_ONE ] && total=$scan_ops
                         detail=$(ycsb_progress "$out/${w}.log" "$total") ;;
                 esac
                 wdone=$(for w in $(sed -n 's/.* workloads=\([A-Z ]*\)$/\1/p' "$b/settings.txt"); do [ -f "$out/${w}.json" ] && printf '%s ' "$w"; done)
@@ -1407,6 +1435,7 @@ print_settings() {
     for s in "${SYSTEMS[@]}"; do use_system "$s"; echo "${s}: dir=${CASS_DIR} sha=${EXPECTED_SHA} table_program=${TABLE_BIN} table=${TABLE} rf=${RF} start=${START_BIN} yaml=${YAML}"; done
     for s in "${SYSTEMS[@]}"; do use_system "$s"; SIZE=${SIZES[0]}; RECORDS=$(records_for "$SIZE"); echo "warmup_${s}=$(warmup_ops)"; done
     echo "ops=${MEASURE_OPS} scan_ops=${SCAN_OPS} max_scan_length=${MAX_SCAN_LENGTH} d_distribution=latest others=uniform"
+    echo "e_max_secs=${E_MAX_SECS} elect_extra_e_one=${ELECT_EXTRA_E_ONE} scan_check_timeout=${SCAN_CHECK_TIMEOUT}"
     echo "load_threads=${LOAD_THREADS} run_threads=${RUN_THREADS} scan_threads=${SCAN_THREADS} memory_gb=${CACHE_GB} heap_gb=${HEAP_GB} load_cl=ALL run_cl=QUORUM marker_byte=on values=ycsb_random"
     echo "tables=leveled_4MB_fanout10 compression=off caching=none read_repair=none compaction_mbps=${COMPACTION_MBPS} unthrottled_after_load=yes max_settle_hours=${MAX_SETTLE_HOURS}"
     echo "elect_cold_tier=${COLD_TIER_IP}:${COLD_TIER_PORT} elect_migration=off scan_check_samples=${SCAN_CHECK_SAMPLES}"
@@ -1458,7 +1487,8 @@ for size in "${SIZES[@]}"; do
         echo "  ${s}  $(records_for "$size") records x ${size} B${note}"
     done
 done
-echo "Workloads: ${WORKLOADS[*]}, ${MEASURE_OPS} operations each (E: ${SCAN_OPS})"
+echo "Workloads: ${WORKLOADS[*]}, ${MEASURE_OPS} operations each (E: ${SCAN_OPS}, stopped after $((E_MAX_SECS / 3600)) h)"
+[ "$ELECT_EXTRA_E_ONE" = "yes" ] && echo "ELECT only: E_ONE after E (E with reads at CL ONE)"
 echo "Threads: ${LOAD_THREADS} for the load, ${RUN_THREADS} for the warmup and workloads, ${SCAN_THREADS} for E (scan)"
 echo ""
 echo "This STOPS all Cassandra/ELECT processes on ${NODES[*]/#/node}, restarts and EMPTIES ELECT's cold tier"

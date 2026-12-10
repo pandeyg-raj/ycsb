@@ -6,7 +6,10 @@
 # All three use ELECT's table setup (leveled compaction, 4 MB SSTables, fanout 10,
 # compression off; caching off, read_repair NONE) and LEAST's values for the settings
 # they share (elect_setup/configure_elect.sh). ELECT keeps its parity on the data
-# nodes (enable_migration: false).
+# nodes (enable_migration: false). ELECT's size-dependent settings (max_level_count,
+# initial_delay, concurrent_ec, max_send_sstables) are written into its elect.yaml
+# before every ELECT run, computed with the formulas of ELECT's experiment scripts
+# (scripts/common.sh, settings.sh) for this data and the README's table settings.
 #
 # Order: elect, cassandra, least. Each run:
 #   1. stop all Cassandra/ELECT processes, delete this build's data/ and logs/
@@ -15,7 +18,10 @@
 #   3. load (CL=ALL, no memory limit); failed inserts are retried
 #   4. wait until the background work after the load is done (compaction unthrottled
 #      during this wait only; LEAST: encoding; ELECT: coding); save storage
-#   5. drain, stop, clear the page cache, start with the 32 GB limit
+#   5. drain, stop, clear the page cache, start with the 32 GB limit. ELECT keeps its
+#      erasure-coding bookkeeping only in memory, so before the drain it is saved
+#      ("nodetool coldStartup backup") and after the restart loaded again
+#      ("nodetool coldStartup reload"), as ELECT's own scripts do
 #   6. read-only warmup, fixed size as in the paper's scripts:
 #      (32 GB - 8 GB heap) / bytes per copy, at most the record count, at least 1M
 #   7. B -> D (latest) -> A -> F (RMW) -> C -> E (scan), one after another with
@@ -72,6 +78,15 @@ YAML_least=cassandra.yaml
 COLD_TIER_IP=10.10.1.7
 COLD_TIER_PORT=8000
 COLD_TIER_DIR=/mydata/elect/src/coldTier
+
+# ELECT's size-dependent settings, with the formulas of its experiment scripts
+# (scripts/common.sh treeSizeEstimation and initialDelayEstimation, settings.sh
+# concurrentEC), for the table settings used here (ELECT's README: 4 MB SSTables,
+# fanout 10). ELECT's yaml defaults (max_level_count: 2) are not sized for the data.
+ELECT_SSTABLE_MB=4
+ELECT_FANOUT=10
+ELECT_KEY_LENGTH=24                 # commonworkload keylength
+ELECT_COLDSTARTUP_WAIT=10           # s after coldStartup backup (copyDB.sh), 5 after reload
 
 # -- Workload -----------------------------------------------------------------
 SIZES=(10000)                       # value size in bytes (one size)
@@ -513,7 +528,7 @@ use_system() {
 # ELECT needs its data/ subfolders and is started detached, as in its README.
 start_cmd() {
     if [ "$SYSTEM" = "elect" ]; then
-        echo "cd ${CASS_DIR} && mkdir -p logs data/receivedParityHashes data/localParityHashes data/ECMetadata data/tmp && (nohup ${START_BIN} > logs/stdout.log 2>&1 < /dev/null &)"
+        echo "cd ${CASS_DIR} && mkdir -p logs data/receivedParityHashes data/localParityHashes data/ECMetadata data/tmp && (nohup ${START_BIN} >> logs/stdout.log 2>&1 < /dev/null &)"
     else
         echo "cd ${CASS_DIR} && mkdir -p logs && ${START_BIN} > /dev/null 2>&1"
     fi
@@ -527,6 +542,33 @@ reset_cold_tier() {
     say "cold tier on ${COLD_TIER_IP}:${COLD_TIER_PORT} restarted and empty"
 }
 records_for() { echo "$FIXED_RECORDS"; }
+
+# -- ELECT's formulas (see ELECT_SSTABLE_MB above), for RECORDS x SIZE on our nodes --
+elect_data_gib() {  # dataSizeEstimation: GiB per node with 3 copies
+    awk -v r="$RECORDS" -v k="$ELECT_KEY_LENGTH" -v v="$SIZE" -v n="${#NODES[@]}" 'BEGIN{printf "%.2f", r * (k + v) / n / 1024 / 1024 / 1024 * 3}'
+}
+elect_size_settings() {
+    local target=$((RECORDS * (ELECT_KEY_LENGTH + SIZE) / ${#NODES[@]} / 1024 / 1024 / 4)) count=$ELECT_SSTABLE_MB level=1 c
+    while [ "$count" -lt "$target" ]; do count=$((count * ELECT_FANOUT)); level=$((level + 1)); done   # treeSizeEstimation
+    [ "$level" -lt 2 ] && level=2       # tiny test data: keep ELECT's default of 2 levels
+    c=$((64 * 4 / ELECT_SSTABLE_MB))    # concurrentEC
+    echo "max_level_count=${level} initial_delay=$(awk -v d="$(elect_data_gib)" 'BEGIN{printf "%.0f", d * 8 + 3}') concurrent_ec=${c} max_send_sstables=$((c / 2))"
+}
+# Writes them into conf/elect.yaml on every node (ELECT must be stopped) and checks them.
+set_elect_size_settings() {
+    local node kv k v cmd="" want got
+    want=$(elect_size_settings)
+    for kv in $want; do
+        k=${kv%%=*}; v=${kv#*=}
+        cmd="${cmd} [ \"\$(grep -c '^${k}:' conf/${YAML})\" = 1 ] || { echo '${k} is not set exactly once'; exit 1; }; sed -i 's/^${k}:.*\$/${k}: ${v}/' conf/${YAML};"
+    done
+    for node in "${NODES[@]}"; do
+        remote "$node" "cd ${CASS_DIR} && ${cmd}" || die "could not set ELECT's size settings on node${node}"
+        got=$(remote "$node" "grep -E '^(max_level_count|initial_delay|concurrent_ec|max_send_sstables):' ${CASS_DIR}/conf/${YAML}" | sed 's/: */=/' | sort | xargs)
+        [ "$got" = "$(echo "$want" | tr ' ' '\n' | sort | xargs)" ] || die "node${node}: ELECT's elect.yaml has '${got}', expected '${want}'"
+    done
+    say "ELECT size settings in elect.yaml: ${want}"
+}
 
 # Fixed warmup size, as in the paper's scripts.
 warmup_ops() {
@@ -840,7 +882,10 @@ fresh_start() {
     stop_nodes "${NODES[@]}"
     delete_build_data
     check_space "$RECORDS"
-    [ "$SYSTEM" = "elect" ] && reset_cold_tier
+    if [ "$SYSTEM" = "elect" ]; then
+        reset_cold_tier
+        set_elect_size_settings
+    fi
     for node in "${NODES[@]}"; do
         remote "$node" "$(start_cmd)"
         wait_un "$node"
@@ -1221,8 +1266,18 @@ run_one() {
         "the first load (${SYSTEM}) is done. Check $OUT/load.log, table.cql and tablestats_after_load.txt. If you stop now, --resume will load this again."
 
     phase "restart with ${CACHE_GB} GB"
+    if [ "$SYSTEM" = "elect" ]; then
+        # Its maps go to <start folder>/data/inMemoryData/ (ECNetutils.getInMemoryDataDir)
+        collect "$OUT/coldstartup_backup.txt" "${CASS_DIR}/bin/nodetool coldStartup backup" || die "coldStartup backup failed. See $OUT/coldstartup_backup.txt"
+        sleep "$ELECT_COLDSTARTUP_WAIT"
+        collect "$OUT/inmemory_files.txt" "ls -l ${CASS_DIR}/data/inMemoryData/ && test -s ${CASS_DIR}/data/inMemoryData/globalStripIdToECMetadataMap"             || die "ELECT's coldStartup backup did not write data/inMemoryData/ (see $OUT/inmemory_files.txt)"
+    fi
     collect "$OUT/drain.txt" "${CASS_DIR}/bin/nodetool drain" || die "drain failed. See $OUT/drain.txt"
     restart_with_limit
+    if [ "$SYSTEM" = "elect" ]; then
+        collect "$OUT/coldstartup_reload.txt" "${CASS_DIR}/bin/nodetool coldStartup reload" || die "coldStartup reload failed. See $OUT/coldstartup_reload.txt"
+        sleep 5
+    fi
     check_running_build
     phase "warmup"
     warmup
@@ -1355,6 +1410,8 @@ print_settings() {
     echo "load_threads=${LOAD_THREADS} run_threads=${RUN_THREADS} scan_threads=${SCAN_THREADS} memory_gb=${CACHE_GB} heap_gb=${HEAP_GB} load_cl=ALL run_cl=QUORUM marker_byte=on values=ycsb_random"
     echo "tables=leveled_4MB_fanout10 compression=off caching=none read_repair=none compaction_mbps=${COMPACTION_MBPS} unthrottled_after_load=yes max_settle_hours=${MAX_SETTLE_HOURS}"
     echo "elect_cold_tier=${COLD_TIER_IP}:${COLD_TIER_PORT} elect_migration=off scan_check_samples=${SCAN_CHECK_SAMPLES}"
+    SIZE=${SIZES[0]}; RECORDS=$(records_for "$SIZE")
+    echo "elect_size_settings: $(elect_size_settings) (formulas of ELECT's scripts, ${ELECT_SSTABLE_MB} MB SSTables, fanout ${ELECT_FANOUT}) elect_coldstartup_backup_reload=yes"
     echo "max_missing_inserts_pct=${MAX_MISSING_INSERTS} min_encoded_pct=${MIN_ENCODED}"
     echo "cpu_mode=${CPU_MODE}"
     echo "commonworkload=$(md5sum < commonworkload | cut -d' ' -f1)"

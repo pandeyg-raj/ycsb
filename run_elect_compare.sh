@@ -107,6 +107,7 @@ WORKLOADS=(B D A F C E)             # E last (see above)
 # take days; Cassandra and LEAST are expected to finish all scans well before this.
 E_MAX_SECS=21600                    # 6 h
 ELECT_EXTRA_E_ONE=yes               # ELECT only: E again at CL ONE after E (E_ONE)
+E_ONE_MAX_SECS=7200                 # 2 h: E_ONE is a side measurement; its throughput is clear by then
 SCAN_CHECK_SAMPLES=50               # step 8
 SCAN_CHECK_TIMEOUT=120              # s per cqlsh query (ELECT's QUORUM scans can wait on recovery)
 
@@ -425,7 +426,8 @@ def table(base):
               "Failed operations are left out of their own latency numbers, so check the failures too.",
               "E uses its own thread count (scan_threads in settings.txt) and runs last.",
               "E stops after e_max_secs (settings.txt): if fewer scans than expected finished, see the warnings.",
-              "E_ONE (ELECT only): E again with reads at CL ONE, ELECT's own setting, run after E on the data E left.",
+              "E_ONE (ELECT only): E again with reads at CL ONE, ELECT's own setting, run after E on the data E left",
+              "  and stopped after e_one_max_secs (settings.txt).",
               "F does 2 requests for each RMW, so do not compare its throughput with the other workloads.",
               "Workloads run one after another on the same data, so compare systems within a workload.",
               "Load uses CL=ALL: 3 acknowledgments for Cassandra and ELECT, 5 for LEAST. It is not a fair insert test.",
@@ -1187,7 +1189,7 @@ run_workload() {    # B D A F C E or E_ONE
            rc_total=$((RECORDS + MEASURE_OPS)); extra=(-p insertcount="$RECORDS" -p maxexecutiontime="$E_MAX_SECS") ;;
         # Same as E, reads at ONE. Its inserts start after the keys E could insert.
         E_ONE) mix=(0 0 0.05 0.95 0); ops=$SCAN_OPS; threads=$SCAN_THREADS; read_cl=ONE
-           rc_total=$((RECORDS + MEASURE_OPS + SCAN_OPS)); extra=(-p insertcount="$RECORDS" -p maxexecutiontime="$E_MAX_SECS") ;;
+           rc_total=$((RECORDS + MEASURE_OPS + SCAN_OPS)); extra=(-p insertcount="$RECORDS" -p maxexecutiontime="$E_ONE_MAX_SECS") ;;
         A) mix=(0.5 0.5 0 0 0) ;;
         F) mix=(0.5 0 0 0 0.5) ;;
         C) mix=(1.0 0 0 0 0) ;;
@@ -1435,7 +1437,7 @@ print_settings() {
     for s in "${SYSTEMS[@]}"; do use_system "$s"; echo "${s}: dir=${CASS_DIR} sha=${EXPECTED_SHA} table_program=${TABLE_BIN} table=${TABLE} rf=${RF} start=${START_BIN} yaml=${YAML}"; done
     for s in "${SYSTEMS[@]}"; do use_system "$s"; SIZE=${SIZES[0]}; RECORDS=$(records_for "$SIZE"); echo "warmup_${s}=$(warmup_ops)"; done
     echo "ops=${MEASURE_OPS} scan_ops=${SCAN_OPS} max_scan_length=${MAX_SCAN_LENGTH} d_distribution=latest others=uniform"
-    echo "e_max_secs=${E_MAX_SECS} elect_extra_e_one=${ELECT_EXTRA_E_ONE} scan_check_timeout=${SCAN_CHECK_TIMEOUT}"
+    echo "e_max_secs=${E_MAX_SECS} elect_extra_e_one=${ELECT_EXTRA_E_ONE} e_one_max_secs=${E_ONE_MAX_SECS} scan_check_timeout=${SCAN_CHECK_TIMEOUT}"
     echo "load_threads=${LOAD_THREADS} run_threads=${RUN_THREADS} scan_threads=${SCAN_THREADS} memory_gb=${CACHE_GB} heap_gb=${HEAP_GB} load_cl=ALL run_cl=QUORUM marker_byte=on values=ycsb_random"
     echo "tables=leveled_4MB_fanout10 compression=off caching=none read_repair=none compaction_mbps=${COMPACTION_MBPS} unthrottled_after_load=yes max_settle_hours=${MAX_SETTLE_HOURS}"
     echo "elect_cold_tier=${COLD_TIER_IP}:${COLD_TIER_PORT} elect_migration=off scan_check_samples=${SCAN_CHECK_SAMPLES}"
@@ -1488,7 +1490,7 @@ for size in "${SIZES[@]}"; do
     done
 done
 echo "Workloads: ${WORKLOADS[*]}, ${MEASURE_OPS} operations each (E: ${SCAN_OPS}, stopped after $((E_MAX_SECS / 3600)) h)"
-[ "$ELECT_EXTRA_E_ONE" = "yes" ] && echo "ELECT only: E_ONE after E (E with reads at CL ONE)"
+[ "$ELECT_EXTRA_E_ONE" = "yes" ] && echo "ELECT only: E_ONE after E (E with reads at CL ONE, stopped after $((E_ONE_MAX_SECS / 3600)) h)"
 echo "Threads: ${LOAD_THREADS} for the load, ${RUN_THREADS} for the warmup and workloads, ${SCAN_THREADS} for E (scan)"
 echo ""
 echo "This STOPS all Cassandra/ELECT processes on ${NODES[*]/#/node}, restarts and EMPTIES ELECT's cold tier"

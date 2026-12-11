@@ -72,7 +72,7 @@ START_elect=bin/elect
 YAML_elect=elect.yaml
 
 DIR_cassandra=/mydata/baseBranch
-SHA_cassandra=b180d84a1311b8536fe2212d1902050b403325c1
+SHA_cassandra=7163009bdbd8b5a921443f32fa01ed0a26a05379   # b180d84a13 + per-read INFO log line commented out
 TABLE_BIN_cassandra=create_table_rep_lcs4_compr_off
 RF_cassandra=3
 TABLE_cassandra=usertable
@@ -1655,8 +1655,29 @@ else
     LOAD_THREADS=${LOAD_THREADS:-$DEFAULT_LOAD_THREADS}
 fi
 [[ "$LOAD_THREADS" =~ ^[1-9][0-9]*$ ]] || die "load threads must be a positive number"
-if [ -n "$RESUME_DIR" ] && ! diff <(print_settings) "$RESUME_DIR/settings.txt"; then
-    die "the settings changed since ${RESUME_DIR} was started (< now, > then). Mixing them would not be fair"
+if [ -n "$RESUME_DIR" ]; then
+    # A changed build line ("<system>: dir=... sha=...") is allowed only for a system that has no
+    # results in this folder yet (no DONE, no workload .json): its numbers all come from the new build.
+    # Every other change still stops the resume. Accepted changes go to settings_changes.txt.
+    changed=$(diff <(print_settings) "$RESUME_DIR/settings.txt" | grep -E '^[<>] ' || true)
+    if [ -n "$changed" ]; then
+        printf '%s
+' "$changed"
+        bad=$(printf '%s
+' "$changed" | while read -r side line; do
+            s=${line%%:*}
+            if [[ " ${SYSTEMS[*]} " == *" ${s} "* ]] && [[ "$line" == "${s}: dir="* ]]                && [ ! -f "$RESUME_DIR/${s}/DONE" ] && ! ls "$RESUME_DIR/${s}"/*.json > /dev/null 2>&1; then
+                continue
+            fi
+            printf '%s %s
+' "$side" "$line"
+        done)
+        [ -z "$bad" ] || die "the settings changed since ${RESUME_DIR} was started (< now, > then). Mixing them would not be fair"
+        { echo "== $(date '+%F %T') resume accepted a changed build of system(s) with no results yet in this folder (< now, > then):"
+          printf '%s
+' "$changed"; } >> "$RESUME_DIR/settings_changes.txt"
+        echo "The build of a system with no results yet changed; recorded in ${RESUME_DIR}/settings_changes.txt"
+    fi
 fi
 
 preflight "${SYSTEMS[@]}"
@@ -1686,6 +1707,7 @@ read -r -p "Continue? (yes/no): " ok
 SYSTEM=""
 if [ -n "$RESUME_DIR" ]; then
     BASE=$RESUME_DIR
+    cp "$0" "$BASE/script_resumed_$(date +%Y%m%d_%H%M%S).sh"
     say "resumed"
 else
     new="${RESULT_PREFIX}_$(date +%Y%m%d_%H%M%S)"

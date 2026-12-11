@@ -52,10 +52,10 @@
 # kept, and the next system runs.
 # --resume skips finished (and FAILED) runs and starts the stopped one again from a new load.
 #
-# Heap: Cassandra and LEAST use cassandra-env.sh's automatic size (8 GB on these
-# machines, as in the paper). ELECT runs with ELECT_HEAP_GB, the heap of ELECT's own
-# setup script (scripts/setupOnEachNode.sh: -Xmx12g); with 8 GB, ELECT's nodes ran out
-# of heap in workload A (run 20261210_080423).
+# Heap: HEAP_GB for all three systems (MAX_HEAP_SIZE at start, -Xmx checked). 12 GB is
+# the heap of ELECT's own setup script (scripts/setupOnEachNode.sh: -Xmx12g); with
+# cassandra-env.sh's automatic 8 GB, ELECT's nodes ran out of heap in workload A
+# (run 20261210_080423). Every node is limited to CACHE_GB in total (heap included).
 # Result folders are never deleted.
 # =============================================================================
 
@@ -130,9 +130,7 @@ SCAN_CHECK_TIMEOUT=120              # s per cqlsh query (ELECT's QUORUM scans ca
 # reads = (CACHE_GB - HEAP_GB) GiB / bytes per copy, at most the record count, at least
 # WARMUP_MIN. Bytes per copy: the value size; for LEAST a third of it (3+2 coding).
 # ELECT counts as a full copy, as in old/run_breakdown_cachemiss_elect.sh.
-HEAP_GB=8                           # Cassandra and LEAST (cassandra-env.sh's automatic size)
-AUTO_HEAP_XMX=-Xmx8192M             # what that automatic size gives here (checked)
-ELECT_HEAP_GB=12                    # ELECT (its scripts/setupOnEachNode.sh: -Xmx12g)
+HEAP_GB=12                          # all three systems (see "Heap" at the top)
 WARMUP_MIN=1000000
 
 # -- Watching the nodes during workloads --------------------------------------
@@ -459,8 +457,8 @@ def table(base):
               "Workloads run one after another on the same data, so compare systems within a workload.",
               "Load uses CL=ALL: 3 acknowledgments for Cassandra and ELECT, 5 for LEAST. It is not a fair insert test.",
               "ELECT has no server-side timers (nodetool breakdown is a LEAST/Cassandra patch).",
-              "Heap: 8 GB for Cassandra and LEAST, elect_heap_gb (settings.txt) for ELECT, the heap of ELECT's own setup",
-              "  script; with 8 GB ELECT ran out of heap in workload A. ELECT's warmup uses (32 GB - its heap).",
+              "Heap: heap_gb (settings.txt) for all three, the heap of ELECT's own setup script; with the automatic",
+              "  8 GB ELECT ran out of heap in workload A. The 32 GB limit per node includes the heap.",
               "<workload>.heap in each system folder: heap use of every node during the workload.",
               "Scan check: YCSB-style scans whose rows differ from the same scan bounded to one token range.",
               "If a system's scan check shows WRONG rows, its E numbers measure wrong answers."]
@@ -575,13 +573,13 @@ use_system() {
 
 # Start the current build on one node (inside a cgroup if the caller put the shell there).
 # ELECT needs its data/ subfolders and is started detached, as in its README.
-# ELECT's heap: MAX_HEAP_SIZE overrides cassandra-env.sh's automatic size (with G1,
+# Heap: MAX_HEAP_SIZE overrides cassandra-env.sh's automatic size (all three use G1, so
 # HEAP_NEWSIZE is not needed); check_running_build checks the -Xmx of the process.
 start_cmd() {
     if [ "$SYSTEM" = "elect" ]; then
-        echo "cd ${CASS_DIR} && mkdir -p logs data/receivedParityHashes data/localParityHashes data/ECMetadata data/tmp && (MAX_HEAP_SIZE=${ELECT_HEAP_GB}G nohup ${START_BIN} >> logs/stdout.log 2>&1 < /dev/null &)"
+        echo "cd ${CASS_DIR} && mkdir -p logs data/receivedParityHashes data/localParityHashes data/ECMetadata data/tmp && (MAX_HEAP_SIZE=${HEAP_GB}G nohup ${START_BIN} >> logs/stdout.log 2>&1 < /dev/null &)"
     else
-        echo "cd ${CASS_DIR} && mkdir -p logs && ${START_BIN} > /dev/null 2>&1"
+        echo "cd ${CASS_DIR} && mkdir -p logs && MAX_HEAP_SIZE=${HEAP_GB}G ${START_BIN} > /dev/null 2>&1"
     fi
 }
 
@@ -623,10 +621,9 @@ set_elect_size_settings() {
 
 # Fixed warmup size, as in the paper's scripts.
 warmup_ops() {
-    local copy=$SIZE n heap=$HEAP_GB
+    local copy=$SIZE n
     [ "$SYSTEM" = "least" ] && copy=$((SIZE / 3))
-    [ "$SYSTEM" = "elect" ] && [ "$TEST_MODE" != "yes" ] && heap=$ELECT_HEAP_GB
-    n=$(( (CACHE_GB - heap) * 1024 * 1024 * 1024 / copy ))
+    n=$(( (CACHE_GB - HEAP_GB) * 1024 * 1024 * 1024 / copy ))
     [ "$n" -gt "$RECORDS" ] && n=$RECORDS
     [ "$n" -lt "$WARMUP_MIN" ] && n=$WARMUP_MIN
     echo "$n"
@@ -867,8 +864,7 @@ check_nodes_up() {  # what just ran
 
 # The heap of the running processes (see "Heap" at the top).
 check_heap() {
-    local node want=$AUTO_HEAP_XMX
-    [ "$SYSTEM" = "elect" ] && want="-Xmx${ELECT_HEAP_GB}G"
+    local node want="-Xmx${HEAP_GB}G"
     for node in "${NODES[@]}"; do
         remote "$node" "ps -eo args | grep '[C]assandraDaemon' | tr ' ' '\n' | grep -qxF -- '${want}'" \
             || die "node${node}: ${SYSTEM} does not run with ${want}"
@@ -1576,7 +1572,7 @@ print_settings() {
     for s in "${SYSTEMS[@]}"; do use_system "$s"; SIZE=${SIZES[0]}; RECORDS=$(records_for "$SIZE"); echo "warmup_${s}=$(warmup_ops)"; done
     echo "ops=${MEASURE_OPS} scan_ops=${SCAN_OPS} max_scan_length=${MAX_SCAN_LENGTH} d_distribution=latest others=uniform"
     echo "e_max_secs=${E_MAX_SECS} elect_extra_e_one=${ELECT_EXTRA_E_ONE} e_one_max_secs=${E_ONE_MAX_SECS} scan_check_timeout=${SCAN_CHECK_TIMEOUT}"
-    echo "load_threads=${LOAD_THREADS} run_threads=${RUN_THREADS} scan_threads=${SCAN_THREADS} memory_gb=${CACHE_GB} heap_gb=${HEAP_GB} elect_heap_gb=${ELECT_HEAP_GB} watch_secs=${WATCH_SECS} load_cl=ALL run_cl=QUORUM marker_byte=on values=ycsb_random"
+    echo "load_threads=${LOAD_THREADS} run_threads=${RUN_THREADS} scan_threads=${SCAN_THREADS} memory_gb=${CACHE_GB} heap_gb=${HEAP_GB} watch_secs=${WATCH_SECS} load_cl=ALL run_cl=QUORUM marker_byte=on values=ycsb_random"
     echo "tables=leveled_4MB_fanout10 compression=off caching=none read_repair=none compaction_mbps=${COMPACTION_MBPS} unthrottled_after_load=yes max_settle_hours=${MAX_SETTLE_HOURS}"
     echo "elect_cold_tier=${COLD_TIER_IP}:${COLD_TIER_PORT} elect_migration=off scan_check_samples=${SCAN_CHECK_SAMPLES}"
     SIZE=${SIZES[0]}; RECORDS=$(records_for "$SIZE")
@@ -1598,7 +1594,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 if [ "$TEST_MODE" = "yes" ]; then
-    FIXED_RECORDS=10000; MEASURE_OPS=2000; SCAN_OPS=200; WARMUP_MIN=2000; HEAP_GB=$((CACHE_GB - 1))
+    FIXED_RECORDS=10000; MEASURE_OPS=2000; SCAN_OPS=200; WARMUP_MIN=2000
     SCAN_CHECK_SAMPLES=5; POLL_SECS=5; ELECT_CODING_STABLE_POLLS=3; WATCH_SECS=5; HEAP_SAMPLE_SECS=10
     RESULT_PREFIX=result_TEST_elect_compare
     echo ">>> TEST MODE: ${FIXED_RECORDS} records, ${MEASURE_OPS} ops (results are not meaningful)"

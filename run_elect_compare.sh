@@ -24,7 +24,7 @@
 #      ("nodetool coldStartup backup") and after the restart loaded again
 #      ("nodetool coldStartup reload"), as ELECT's own scripts do
 #   6. read-only warmup, fixed size as in the paper's scripts:
-#      (32 GB - 8 GB heap) / bytes per copy, at most the record count, at least 1M
+#      (32 GB - heap) / bytes per copy, at most the record count, at least 1M
 #   7. B -> D (latest) -> A -> F (RMW) -> C -> E (scan), one after another with
 #      no reload, restart or wait in between. E runs last because ELECT's scans
 #      rebuild coded data back into full copies (online recovery). E stops after
@@ -44,9 +44,18 @@
 #
 # Failed operations (for example, scan timeouts) do NOT stop the script. They are
 # counted, shown as warnings and listed in summary.txt. It does stop if every
-# operation of one type fails, a node goes down, or too many inserts are missing.
-# If the script stops, it keeps that run's data and logs.
-# --resume skips finished runs and starts the failed one again from a new load.
+# operation of one type fails, a node goes down between steps, or too many inserts
+# are missing. If the script stops, it keeps that run's data and logs.
+# A node whose Cassandra/ELECT process dies DURING a workload (checked every
+# WATCH_SECS) ends that system's run: YCSB is stopped, the reason goes to
+# <system>/FAILED and summary.txt, the logs are saved, the workloads it finished are
+# kept, and the next system runs.
+# --resume skips finished (and FAILED) runs and starts the stopped one again from a new load.
+#
+# Heap: Cassandra and LEAST use cassandra-env.sh's automatic size (8 GB on these
+# machines, as in the paper). ELECT runs with ELECT_HEAP_GB, the heap of ELECT's own
+# setup script (scripts/setupOnEachNode.sh: -Xmx12g); with 8 GB, ELECT's nodes ran out
+# of heap in workload A (run 20261210_080423).
 # Result folders are never deleted.
 # =============================================================================
 
@@ -121,8 +130,14 @@ SCAN_CHECK_TIMEOUT=120              # s per cqlsh query (ELECT's QUORUM scans ca
 # reads = (CACHE_GB - HEAP_GB) GiB / bytes per copy, at most the record count, at least
 # WARMUP_MIN. Bytes per copy: the value size; for LEAST a third of it (3+2 coding).
 # ELECT counts as a full copy, as in old/run_breakdown_cachemiss_elect.sh.
-HEAP_GB=8
+HEAP_GB=8                           # Cassandra and LEAST (cassandra-env.sh's automatic size)
+AUTO_HEAP_XMX=-Xmx8192M             # what that automatic size gives here (checked)
+ELECT_HEAP_GB=12                    # ELECT (its scripts/setupOnEachNode.sh: -Xmx12g)
 WARMUP_MIN=1000000
+
+# -- Watching the nodes during workloads --------------------------------------
+WATCH_SECS=60                       # check that every node's process still runs
+HEAP_SAMPLE_SECS=300                # heap use of every node, saved in <workload>.heap
 
 # -- Checks and pauses --------------------------------------------------------
 MAX_MISSING_INSERTS=0.1             # % of records that may be missing after the load
@@ -397,13 +412,19 @@ def table(base):
     data, notes, rows = {}, [], []
     for s in systems:
         d = os.path.join(base, s)
-        if not os.path.exists(os.path.join(d, "DONE")):
+        failed = os.path.join(d, "FAILED")
+        if os.path.exists(failed):
+            notes.append(f"FAILED ({s}): {open(failed).read().strip()}. Only the workloads it finished before are shown.")
+        elif not os.path.exists(os.path.join(d, "DONE")):
             notes.append(f"NOT FINISHED: {s}")
             continue
-        r = json.load(open(os.path.join(d, "run.json")))
-        data[s, "run"] = r["metrics"]
-        notes += [f"WARNING ({s}): {x}" for x in r["warnings"]]
-        for w in ORDER + [x for x in EXTRA.get(s, []) if os.path.exists(os.path.join(d, f"{x}.json"))]:
+        if os.path.exists(os.path.join(d, "run.json")):
+            r = json.load(open(os.path.join(d, "run.json")))
+            data[s, "run"] = r["metrics"]
+            notes += [f"WARNING ({s}): {x}" for x in r["warnings"]]
+        for w in ORDER + EXTRA.get(s, []):
+            if not os.path.exists(os.path.join(d, f"{w}.json")):
+                continue
             j = json.load(open(os.path.join(d, f"{w}.json")))
             data[s, w] = j["metrics"]
             notes += [f"WARNING ({s} {w}): {x}" for x in j["warnings"]]
@@ -438,6 +459,9 @@ def table(base):
               "Workloads run one after another on the same data, so compare systems within a workload.",
               "Load uses CL=ALL: 3 acknowledgments for Cassandra and ELECT, 5 for LEAST. It is not a fair insert test.",
               "ELECT has no server-side timers (nodetool breakdown is a LEAST/Cassandra patch).",
+              "Heap: 8 GB for Cassandra and LEAST, elect_heap_gb (settings.txt) for ELECT, the heap of ELECT's own setup",
+              "  script; with 8 GB ELECT ran out of heap in workload A. ELECT's warmup uses (32 GB - its heap).",
+              "<workload>.heap in each system folder: heap use of every node during the workload.",
               "Scan check: YCSB-style scans whose rows differ from the same scan bounded to one token range.",
               "If a system's scan check shows WRONG rows, its E numbers measure wrong answers."]
     text = "\n".join(lines + notes) + "\n"
@@ -551,9 +575,11 @@ use_system() {
 
 # Start the current build on one node (inside a cgroup if the caller put the shell there).
 # ELECT needs its data/ subfolders and is started detached, as in its README.
+# ELECT's heap: MAX_HEAP_SIZE overrides cassandra-env.sh's automatic size (with G1,
+# HEAP_NEWSIZE is not needed); check_running_build checks the -Xmx of the process.
 start_cmd() {
     if [ "$SYSTEM" = "elect" ]; then
-        echo "cd ${CASS_DIR} && mkdir -p logs data/receivedParityHashes data/localParityHashes data/ECMetadata data/tmp && (nohup ${START_BIN} >> logs/stdout.log 2>&1 < /dev/null &)"
+        echo "cd ${CASS_DIR} && mkdir -p logs data/receivedParityHashes data/localParityHashes data/ECMetadata data/tmp && (MAX_HEAP_SIZE=${ELECT_HEAP_GB}G nohup ${START_BIN} >> logs/stdout.log 2>&1 < /dev/null &)"
     else
         echo "cd ${CASS_DIR} && mkdir -p logs && ${START_BIN} > /dev/null 2>&1"
     fi
@@ -597,9 +623,10 @@ set_elect_size_settings() {
 
 # Fixed warmup size, as in the paper's scripts.
 warmup_ops() {
-    local copy=$SIZE n
+    local copy=$SIZE n heap=$HEAP_GB
     [ "$SYSTEM" = "least" ] && copy=$((SIZE / 3))
-    n=$(( (CACHE_GB - HEAP_GB) * 1024 * 1024 * 1024 / copy ))
+    [ "$SYSTEM" = "elect" ] && [ "$TEST_MODE" != "yes" ] && heap=$ELECT_HEAP_GB
+    n=$(( (CACHE_GB - heap) * 1024 * 1024 * 1024 / copy ))
     [ "$n" -gt "$RECORDS" ] && n=$RECORDS
     [ "$n" -lt "$WARMUP_MIN" ] && n=$WARMUP_MIN
     echo "$n"
@@ -838,9 +865,21 @@ check_nodes_up() {  # what just ran
     return 0
 }
 
+# The heap of the running processes (see "Heap" at the top).
+check_heap() {
+    local node want=$AUTO_HEAP_XMX
+    [ "$SYSTEM" = "elect" ] && want="-Xmx${ELECT_HEAP_GB}G"
+    for node in "${NODES[@]}"; do
+        remote "$node" "ps -eo args | grep '[C]assandraDaemon' | tr ' ' '\n' | grep -qxF -- '${want}'" \
+            || die "node${node}: ${SYSTEM} does not run with ${want}"
+    done
+    echo "  heap ${want#-Xmx} on all nodes"
+}
+
 # Check the code that is actually running ("-dirty" from config edits is fine).
 check_running_build() {
     local node sha
+    check_heap
     if [ "$SYSTEM" = "elect" ]; then
         collect "${OUT}/running_build.txt" "${CASS_DIR}/bin/nodetool version; git -C ${CASS_DIR} rev-parse HEAD" || die "nodetool version failed on a node"
         [ "$(grep -c "^${EXPECTED_SHA}\$" "${OUT}/running_build.txt")" = "${#NODES[@]}" ] || die "ELECT is not at ${EXPECTED_SHA} on every node (see ${OUT}/running_build.txt)"
@@ -1203,9 +1242,49 @@ warmup() {
     warmup_batch 1 "$n"
 }
 
+# "up" or "down" for the Cassandra/ELECT process on one node; nothing if ssh failed.
+node_state() {
+    timeout 30 ssh -n "${SSH_USER}@$(node_ip "$1")" "if pgrep -f '[C]assandraDaemon' > /dev/null; then echo up; else echo down; fi" 2> /dev/null
+}
+heap_sample() {     # output file: one line per node, "time nodeN used / max MB"
+    local node h
+    for node in "${NODES[@]}"; do
+        h=$(timeout 60 ssh -n "${SSH_USER}@$(node_ip "$node")" "${CASS_DIR}/bin/nodetool info 2> /dev/null | grep -m1 '^Heap Memory'" 2> /dev/null | sed 's/.*: *//')
+        echo "$(date '+%F %T') node${node} ${h:-no answer}" >> "$1"
+    done
+}
+kill_tree() { local c; for c in $(pgrep -P "$1"); do kill_tree "$c"; done; kill "$1" 2> /dev/null; }
+
+# While a workload runs (YCSB's pid): every WATCH_SECS check that every node's process
+# still runs, every HEAP_SAMPLE_SECS save the heap use. Returns 1, with DOWN_NODES
+# set, if a node's process is gone in two checks in a row (a failed ssh does not count).
+watch_nodes() {     # ycsb pid, heap file
+    local pid=$1 t=0 node s down strikes=0
+    DOWN_NODES=""
+    heap_sample "$2"
+    while kill -0 "$pid" 2> /dev/null; do
+        sleep 5; t=$((t + 5))
+        kill -0 "$pid" 2> /dev/null || break
+        [ $((t % HEAP_SAMPLE_SECS)) -eq 0 ] && heap_sample "$2"
+        [ $((t % WATCH_SECS)) -eq 0 ] || continue
+        down=""
+        for node in "${NODES[@]}"; do
+            s=$(node_state "$node")
+            [ "$s" = "down" ] && down="${down} node${node}"
+        done
+        if [ -z "$down" ]; then strikes=0; continue; fi
+        strikes=$((strikes + 1))
+        [ "$strikes" -eq 1 ] && say "WARNING: no ${SYSTEM} process on${down}; checking again in ${WATCH_SECS} s"
+        if [ "$strikes" -ge 2 ]; then DOWN_NODES=$down; return 1; fi
+    done
+    heap_sample "$2"
+    return 0
+}
+
+# Returns 1 (FAIL_REASON set) if a node's process died during the workload.
 run_workload() {    # B D A F C E or E_ONE
     local w=$1 p="${OUT}/$1" ops=$MEASURE_OPS threads=$RUN_THREADS mix dist=uniform extra=() read_cl=QUORUM
-    local rc_total=$RECORDS
+    local rc_total=$RECORDS ypid
     case "$w" in        # read update insert scan rmw
         B) mix=(0.95 0.05 0 0 0) ;;
         D) mix=(0.95 0 0.05 0 0); dist=latest ;;
@@ -1229,8 +1308,16 @@ run_workload() {    # B D A F C E or E_ONE
         -p scanproportion="${mix[3]}" -p readmodifywriteproportion="${mix[4]}" \
         -p requestdistribution="$dist" -p maxscanlength="$MAX_SCAN_LENGTH" -p scanlengthdistribution=uniform \
         -p cassandra.writeconsistencylevel=QUORUM -p cassandra.readconsistencylevel="$read_cl" \
-        -p measurementtype=raw -p measurement.raw.output_file="${p}.scr" > "${p}.log" 2>&1 \
-        || die "workload $w failed. See ${p}.log"
+        -p measurementtype=raw -p measurement.raw.output_file="${p}.scr" > "${p}.log" 2>&1 &
+    ypid=$!
+    if ! watch_nodes "$ypid" "${p}.heap"; then
+        kill_tree "$ypid"
+        wait "$ypid" 2> /dev/null
+        snapshot "${p}.after"
+        FAIL_REASON="the ${SYSTEM} process stopped on${DOWN_NODES} during workload ${w} (YCSB was stopped; see ${w}.log, ${w}.heap and logs/)"
+        return 1
+    fi
+    wait "$ypid" || die "workload $w failed. See ${p}.log"
     snapshot "${p}.after"
     check_nodes_up "workload $w"
     save_and_reset_timers "$p"
@@ -1262,6 +1349,27 @@ finish_cleanup() {
     [ -z "$keep" ] || use_system "$keep"
 }
 
+# A node's process died during a workload: keep what finished, save the logs, clean up,
+# and let the next system run.
+system_failed() {   # reason
+    local node
+    say "ERROR (${SYSTEM}): $1. Its remaining steps are skipped; its finished workloads are kept and the next system runs"
+    echo "$1" > "$OUT/FAILED"
+    collect "$OUT/status_at_failure.txt" "${CASS_DIR}/bin/nodetool status; ls -l ${CASS_DIR}/*.hprof 2> /dev/null" \
+        || say "WARNING: nodetool status failed on a node (see $OUT/status_at_failure.txt)"
+    for node in "${NODES[@]}"; do
+        remote "$node" "grep -E 'OutOfMemory|java_pid[0-9]+\.hprof' ${CASS_DIR}/logs/stdout.log ${CASS_DIR}/logs/system.log 2> /dev/null | tail -5" \
+            >> "$OUT/oom_at_failure.txt" 2>&1
+    done
+    cpu_mhz_summary "${SIZE}B_${SYSTEM}" > "$OUT/cpu_mhz.txt"
+    stop_nodes "${NODES[@]}"
+    save_logs "$OUT/logs"
+    phase "failed"
+    echo "$SYSTEM" > "$BASE/cleanup_pending"
+    echo "between none" > "$BASE/.cpu_label"
+    finish_cleanup
+}
+
 # =============================================================================
 # One run: one system at one size
 # =============================================================================
@@ -1272,6 +1380,7 @@ run_one() {
     OUT="$BASE/${SYSTEM}"
     RECORDS=$(records_for "$SIZE")
     if [ -f "$OUT/DONE" ]; then say "skipping ${SYSTEM}: already done"; return 0; fi
+    if [ -f "$OUT/FAILED" ]; then say "skipping ${SYSTEM}: it failed before ($(cat "$OUT/FAILED"))"; return 0; fi
     cpu_check_logged "before ${SYSTEM}"
     finish_cleanup
     if [ -d "$OUT" ]; then
@@ -1336,12 +1445,12 @@ run_one() {
     for w in "${WORKLOADS[@]}"; do
         [ "$w" = E ] && save_storage before_E
         phase "workload $w"
-        run_workload "$w"
+        run_workload "$w" || { system_failed "$FAIL_REASON"; return 0; }
         [ "$w" = E ] && save_storage after_E
     done
     if [ "$SYSTEM" = "elect" ] && [ "$ELECT_EXTRA_E_ONE" = "yes" ]; then
         phase "workload E_ONE"
-        run_workload E_ONE
+        run_workload E_ONE || { system_failed "$FAIL_REASON"; return 0; }
     fi
     phase "scan check"
     scan_check
@@ -1423,6 +1532,9 @@ status_main() {     # [result folder]
                 done_runs=$((done_runs + 1))
                 printf '  [done]  %4s B %-9s  took %s\n' "$size" "$sys" \
                     "$(fmt_secs $(( $(tail -1 "$out/timings.txt" | cut -d' ' -f1) - $(head -1 "$out/timings.txt" | cut -d' ' -f1) )))"
+            elif [ -f "$out/FAILED" ]; then
+                done_runs=$((done_runs + 1))
+                printf '  [FAIL]  %4s B %-9s  %s\n' "$size" "$sys" "$(cat "$out/FAILED")"
             elif [ -f "$out/timings.txt" ]; then
                 lastts=$(tail -1 "$out/timings.txt" | cut -d' ' -f1)
                 phase=$(tail -1 "$out/timings.txt" | cut -d' ' -f2-)
@@ -1464,7 +1576,7 @@ print_settings() {
     for s in "${SYSTEMS[@]}"; do use_system "$s"; SIZE=${SIZES[0]}; RECORDS=$(records_for "$SIZE"); echo "warmup_${s}=$(warmup_ops)"; done
     echo "ops=${MEASURE_OPS} scan_ops=${SCAN_OPS} max_scan_length=${MAX_SCAN_LENGTH} d_distribution=latest others=uniform"
     echo "e_max_secs=${E_MAX_SECS} elect_extra_e_one=${ELECT_EXTRA_E_ONE} e_one_max_secs=${E_ONE_MAX_SECS} scan_check_timeout=${SCAN_CHECK_TIMEOUT}"
-    echo "load_threads=${LOAD_THREADS} run_threads=${RUN_THREADS} scan_threads=${SCAN_THREADS} memory_gb=${CACHE_GB} heap_gb=${HEAP_GB} load_cl=ALL run_cl=QUORUM marker_byte=on values=ycsb_random"
+    echo "load_threads=${LOAD_THREADS} run_threads=${RUN_THREADS} scan_threads=${SCAN_THREADS} memory_gb=${CACHE_GB} heap_gb=${HEAP_GB} elect_heap_gb=${ELECT_HEAP_GB} watch_secs=${WATCH_SECS} load_cl=ALL run_cl=QUORUM marker_byte=on values=ycsb_random"
     echo "tables=leveled_4MB_fanout10 compression=off caching=none read_repair=none compaction_mbps=${COMPACTION_MBPS} unthrottled_after_load=yes max_settle_hours=${MAX_SETTLE_HOURS}"
     echo "elect_cold_tier=${COLD_TIER_IP}:${COLD_TIER_PORT} elect_migration=off scan_check_samples=${SCAN_CHECK_SAMPLES}"
     SIZE=${SIZES[0]}; RECORDS=$(records_for "$SIZE")
@@ -1487,7 +1599,7 @@ while [ $# -gt 0 ]; do
 done
 if [ "$TEST_MODE" = "yes" ]; then
     FIXED_RECORDS=10000; MEASURE_OPS=2000; SCAN_OPS=200; WARMUP_MIN=2000; HEAP_GB=$((CACHE_GB - 1))
-    SCAN_CHECK_SAMPLES=5; POLL_SECS=5; ELECT_CODING_STABLE_POLLS=3
+    SCAN_CHECK_SAMPLES=5; POLL_SECS=5; ELECT_CODING_STABLE_POLLS=3; WATCH_SECS=5; HEAP_SAMPLE_SECS=10
     RESULT_PREFIX=result_TEST_elect_compare
     echo ">>> TEST MODE: ${FIXED_RECORDS} records, ${MEASURE_OPS} ops (results are not meaningful)"
 fi

@@ -46,8 +46,9 @@
 # counted, shown as warnings and listed in summary.txt. It does stop if every
 # operation of one type fails, a node goes down between steps, or too many inserts
 # are missing. If the script stops, it keeps that run's data and logs.
-# A node whose Cassandra/ELECT process dies DURING a workload (checked every
-# WATCH_SECS) ends that system's run: YCSB is stopped, the reason goes to
+# A node whose Cassandra/ELECT process dies DURING the warmup or a workload (checked
+# every WATCH_SECS), or YCSB making no progress for STALL_SECS (for example a JVM that
+# ran out of heap but has not exited), ends that system's run: YCSB is stopped, the reason goes to
 # <system>/FAILED and summary.txt, the logs are saved, the workloads it finished are
 # kept, and the next system runs.
 # --resume skips finished (and FAILED) runs and starts the stopped one again from a new load.
@@ -105,6 +106,13 @@ ELECT_COLDSTARTUP_WAIT=10           # s after coldStartup backup (copyDB.sh), 5 
 # The coding check waits for it, plus this margin, and then for the first parity files.
 ELECT_CODING_START_MARGIN_MIN=10
 ELECT_CODING_FIRST_PARITY_HOURS=2   # stop if no parity files appear this long after the delay
+# initial_delay also delays ELECT's parity-update task (CassandraDaemon L468), the only
+# thing that empties the in-heap queues of whole old/new SSTable copies that compactions
+# of coded SSTables create. With 317 min after the 32 GB restart, updates filled the heap
+# (OOM in workload A at 8 and 12 GB). So before that restart initial_delay is set to
+# this (ELECT's tasks then run every minute during the workloads, as in a long-running
+# ELECT). It must be longer than a node's restart + coldStartup reload (checked).
+ELECT_RUN_INITIAL_DELAY_MIN=10
 
 # -- Workload -----------------------------------------------------------------
 SIZES=(10000)                       # value size in bytes (one size)
@@ -135,6 +143,8 @@ WARMUP_MIN=1000000
 
 # -- Watching the nodes during workloads --------------------------------------
 WATCH_SECS=60                       # check that every node's process still runs
+STALL_SECS=1200                     # and that YCSB's operation count grew in this time
+STALL_SECS_E=3600                   # E and E_ONE: ELECT's scans can wait long on recovery
 HEAP_SAMPLE_SECS=300                # heap use of every node, saved in <workload>.heap
 
 # -- Checks and pauses --------------------------------------------------------
@@ -460,6 +470,9 @@ def table(base):
               "Heap: heap_gb (settings.txt) for all three, the heap of ELECT's own setup script; with the automatic",
               "  8 GB ELECT ran out of heap in workload A. The 32 GB limit per node includes the heap.",
               "<workload>.heap in each system folder: heap use of every node during the workload.",
+              "ELECT: initial_delay is set to elect_run_initial_delay_min (settings.txt) before the 32 GB restart, so its",
+              "  coding and parity-update tasks run every minute during the workloads (with the load's value they would",
+              "  not run for hours after the restart, and the parity-update queues filled the heap).",
               "Scan check: YCSB-style scans whose rows differ from the same scan bounded to one token range.",
               "If a system's scan check shows WRONG rows, its E numbers measure wrong answers."]
     text = "\n".join(lines + notes) + "\n"
@@ -617,6 +630,16 @@ set_elect_size_settings() {
         [ "$got" = "$(echo "$want" | tr ' ' '\n' | sort | xargs)" ] || die "node${node}: ELECT's elect.yaml has '${got}', expected '${want}'"
     done
     say "ELECT size settings in elect.yaml: ${want}"
+}
+# Before the 32 GB restart: initial_delay -> ELECT_RUN_INITIAL_DELAY_MIN (see there).
+# elect.yaml is read only at start, so the running ELECT is not affected.
+set_elect_run_delay() {
+    local node got
+    for node in "${NODES[@]}"; do
+        got=$(remote "$node" "cd ${CASS_DIR} && [ \"\$(grep -c '^initial_delay:' conf/${YAML})\" = 1 ] && sed -i 's/^initial_delay:.*\$/initial_delay: ${ELECT_RUN_INITIAL_DELAY_MIN}/' conf/${YAML} && grep '^initial_delay:' conf/${YAML}")
+        [ "$got" = "initial_delay: ${ELECT_RUN_INITIAL_DELAY_MIN}" ] || die "node${node}: could not set initial_delay to ${ELECT_RUN_INITIAL_DELAY_MIN} in ${YAML} (got '${got}')"
+    done
+    say "ELECT initial_delay for the workloads: ${ELECT_RUN_INITIAL_DELAY_MIN} min after the restart (its tasks then run every minute)"
 }
 
 # Fixed warmup size, as in the paper's scripts.
@@ -961,9 +984,10 @@ fresh_start() {
 
 # One node at a time, page cache cleared, 32 GB limit.
 restart_with_limit() {
-    local node bytes=$((CACHE_GB * 1024 * 1024 * 1024))
+    local node bytes=$((CACHE_GB * 1024 * 1024 * 1024)) t0 took
     for node in "${NODES[@]}"; do
         stop_nodes "$node"
+        t0=$(date +%s)
         remote "$node" "cd ${CASS_DIR} && mkdir -p logs && \
             echo ${bytes} | sudo tee ${CGROUP}/memory.max > /dev/null && \
             echo \$\$ | sudo tee ${CGROUP}/cgroup.procs > /dev/null && \
@@ -975,6 +999,11 @@ restart_with_limit() {
         if [ "$SYSTEM" = "elect" ]; then
             remote "$node" "${CASS_DIR}/bin/nodetool coldStartup reload" >> "$OUT/coldstartup_reload.txt" 2>&1 \
                 || die "node${node}: coldStartup reload failed. See $OUT/coldstartup_reload.txt"
+            took=$(( $(date +%s) - t0 ))
+            echo "  node${node}: coldStartup reload done ${took} s after the start"
+            echo "node${node} reload_after_start_secs=${took}" >> "$OUT/coldstartup_reload.txt"
+            [ "$took" -lt $(( (ELECT_RUN_INITIAL_DELAY_MIN - 2) * 60 )) ] \
+                || die "node${node}: coldStartup reload finished ${took} s after the start, too close to initial_delay (${ELECT_RUN_INITIAL_DELAY_MIN} min)"
         fi
         [ "$(remote "$node" "cat ${CGROUP}/memory.max")" = "$bytes" ] || die "node${node}: memory.max is not ${bytes}"
         remote "$node" "for p in \$(pgrep -f '[C]assandraDaemon'); do grep -qF '/${CGROUP##*/}' /proc/\$p/cgroup && exit 0; done; exit 1" \
@@ -1213,15 +1242,23 @@ load_data() {       # threads
     say "load done: $(awk -F', ' '/^\[OVERALL\], Throughput/{printf "%.0f", $3}' "${OUT}/load.log") inserts/s"
 }
 
-warmup_batch() {    # batch number, reads -> sets DISK_PER_READ
-    local p="${OUT}/warmup_$1"
+warmup_batch() {    # batch number, reads -> sets DISK_PER_READ; returns 1 (FAIL_REASON) like run_workload
+    local p="${OUT}/warmup_$1" ypid
     snapshot "${p}.before"
     ycsb run -threads "$RUN_THREADS" \
         -p operationcount="$2" -p recordcount="$RECORDS" -p fieldlength="$SIZE" -p cassandra.isEC=true -p table="$TABLE" \
         -p readproportion=1.0 -p updateproportion=0 -p insertproportion=0 -p scanproportion=0 -p readmodifywriteproportion=0 \
         -p requestdistribution=uniform \
         -p cassandra.writeconsistencylevel=QUORUM -p cassandra.readconsistencylevel=QUORUM \
-        -p measurementtype=hdrhistogram > "${p}.log" 2>&1 || die "warmup failed. See ${p}.log"
+        -p measurementtype=hdrhistogram > "${p}.log" 2>&1 &
+    ypid=$!
+    if ! watch_nodes "$ypid" "${p}.heap" "${p}.log" "$STALL_SECS"; then
+        kill_tree "$ypid"
+        wait "$ypid" 2> /dev/null
+        FAIL_REASON="${WATCH_PROBLEM} during the warmup (YCSB was stopped; see warmup_$1.log and logs/)"
+        return 1
+    fi
+    wait "$ypid" || die "warmup failed. See ${p}.log"
     snapshot "${p}.after"
     check_hdr "${p}.log" READ "$2" 100
     check_nodes_up "warmup batch $1"
@@ -1251,18 +1288,27 @@ heap_sample() {     # output file: one line per node, "time nodeN used / max MB"
 }
 kill_tree() { local c; for c in $(pgrep -P "$1"); do kill_tree "$c"; done; kill "$1" 2> /dev/null; }
 
-# While a workload runs (YCSB's pid): every WATCH_SECS check that every node's process
-# still runs, every HEAP_SAMPLE_SECS save the heap use. Returns 1, with DOWN_NODES
-# set, if a node's process is gone in two checks in a row (a failed ssh does not count).
-watch_nodes() {     # ycsb pid, heap file
-    local pid=$1 t=0 node s down strikes=0
-    DOWN_NODES=""
+# While YCSB runs (its pid): every WATCH_SECS check that every node's process still
+# runs and that YCSB's operation count (its 10 s status line) grew within STALL_SECS;
+# every HEAP_SAMPLE_SECS save the heap use. Returns 1 with WATCH_PROBLEM set if a
+# node's process is gone in two checks in a row (a failed ssh does not count) or YCSB
+# made no progress for STALL_SECS.
+watch_nodes() {     # ycsb pid, heap file, ycsb log, stall seconds
+    local pid=$1 t=0 node s down strikes=0 ops last_ops=-1 last_change=0 stall=$4
+    WATCH_PROBLEM=""
     heap_sample "$2"
     while kill -0 "$pid" 2> /dev/null; do
         sleep 5; t=$((t + 5))
         kill -0 "$pid" 2> /dev/null || break
         [ $((t % HEAP_SAMPLE_SECS)) -eq 0 ] && heap_sample "$2"
         [ $((t % WATCH_SECS)) -eq 0 ] || continue
+        ops=$(grep -aoE '[0-9]+ operations;' "$3" 2> /dev/null | tail -1 | cut -d' ' -f1)
+        ops=${ops:-0}
+        if [ "$ops" != "$last_ops" ]; then last_ops=$ops; last_change=$t
+        elif [ $((t - last_change)) -ge "$stall" ]; then
+            WATCH_PROBLEM="YCSB made no progress for $((stall / 60)) min (stuck at ${ops} operations)"
+            return 1
+        fi
         down=""
         for node in "${NODES[@]}"; do
             s=$(node_state "$node")
@@ -1271,7 +1317,7 @@ watch_nodes() {     # ycsb pid, heap file
         if [ -z "$down" ]; then strikes=0; continue; fi
         strikes=$((strikes + 1))
         [ "$strikes" -eq 1 ] && say "WARNING: no ${SYSTEM} process on${down}; checking again in ${WATCH_SECS} s"
-        if [ "$strikes" -ge 2 ]; then DOWN_NODES=$down; return 1; fi
+        if [ "$strikes" -ge 2 ]; then WATCH_PROBLEM="the ${SYSTEM} process stopped on${down}"; return 1; fi
     done
     heap_sample "$2"
     return 0
@@ -1280,17 +1326,17 @@ watch_nodes() {     # ycsb pid, heap file
 # Returns 1 (FAIL_REASON set) if a node's process died during the workload.
 run_workload() {    # B D A F C E or E_ONE
     local w=$1 p="${OUT}/$1" ops=$MEASURE_OPS threads=$RUN_THREADS mix dist=uniform extra=() read_cl=QUORUM
-    local rc_total=$RECORDS ypid
+    local rc_total=$RECORDS ypid stall=$STALL_SECS
     case "$w" in        # read update insert scan rmw
         B) mix=(0.95 0.05 0 0 0) ;;
         D) mix=(0.95 0 0.05 0 0); dist=latest ;;
         # E inserts after every key D could have used, and scans start at the loaded keys.
         # (E runs last here; D's inserts are the only new keys before it.)
         E) mix=(0 0 0.05 0.95 0); ops=$SCAN_OPS; threads=$SCAN_THREADS
-           rc_total=$((RECORDS + MEASURE_OPS)); extra=(-p insertcount="$RECORDS" -p maxexecutiontime="$E_MAX_SECS") ;;
+           rc_total=$((RECORDS + MEASURE_OPS)); extra=(-p insertcount="$RECORDS" -p maxexecutiontime="$E_MAX_SECS"); stall=$STALL_SECS_E ;;
         # Same as E, reads at ONE. Its inserts start after the keys E could insert.
         E_ONE) mix=(0 0 0.05 0.95 0); ops=$SCAN_OPS; threads=$SCAN_THREADS; read_cl=ONE
-           rc_total=$((RECORDS + MEASURE_OPS + SCAN_OPS)); extra=(-p insertcount="$RECORDS" -p maxexecutiontime="$E_ONE_MAX_SECS") ;;
+           rc_total=$((RECORDS + MEASURE_OPS + SCAN_OPS)); extra=(-p insertcount="$RECORDS" -p maxexecutiontime="$E_ONE_MAX_SECS"); stall=$STALL_SECS_E ;;
         A) mix=(0.5 0.5 0 0 0) ;;
         F) mix=(0.5 0 0 0 0.5) ;;
         C) mix=(1.0 0 0 0 0) ;;
@@ -1306,11 +1352,11 @@ run_workload() {    # B D A F C E or E_ONE
         -p cassandra.writeconsistencylevel=QUORUM -p cassandra.readconsistencylevel="$read_cl" \
         -p measurementtype=raw -p measurement.raw.output_file="${p}.scr" > "${p}.log" 2>&1 &
     ypid=$!
-    if ! watch_nodes "$ypid" "${p}.heap"; then
+    if ! watch_nodes "$ypid" "${p}.heap" "${p}.log" "$stall"; then
         kill_tree "$ypid"
         wait "$ypid" 2> /dev/null
         snapshot "${p}.after"
-        FAIL_REASON="the ${SYSTEM} process stopped on${DOWN_NODES} during workload ${w} (YCSB was stopped; see ${w}.log, ${w}.heap and logs/)"
+        FAIL_REASON="${WATCH_PROBLEM} during workload ${w} (YCSB was stopped; see ${w}.log, ${w}.heap and logs/)"
         return 1
     fi
     wait "$ypid" || die "workload $w failed. See ${p}.log"
@@ -1431,12 +1477,13 @@ run_one() {
         sleep "$ELECT_COLDSTARTUP_WAIT"
         collect "$OUT/inmemory_files.txt" "ls -l ${CASS_DIR}/data/inMemoryData/ && test -s ${CASS_DIR}/data/inMemoryData/globalStripIdToECMetadataMap" \
             || die "ELECT's coldStartup backup did not write data/inMemoryData/ (see $OUT/inmemory_files.txt)"
+        set_elect_run_delay
     fi
     collect "$OUT/drain.txt" "${CASS_DIR}/bin/nodetool drain" || die "drain failed. See $OUT/drain.txt"
     restart_with_limit      # ELECT: also coldStartup reload on each node
     check_running_build
     phase "warmup"
-    warmup
+    warmup || { system_failed "$FAIL_REASON"; return 0; }
     save_and_reset_timers "$OUT/warmup"
     for w in "${WORKLOADS[@]}"; do
         [ "$w" = E ] && save_storage before_E
@@ -1572,7 +1619,7 @@ print_settings() {
     for s in "${SYSTEMS[@]}"; do use_system "$s"; SIZE=${SIZES[0]}; RECORDS=$(records_for "$SIZE"); echo "warmup_${s}=$(warmup_ops)"; done
     echo "ops=${MEASURE_OPS} scan_ops=${SCAN_OPS} max_scan_length=${MAX_SCAN_LENGTH} d_distribution=latest others=uniform"
     echo "e_max_secs=${E_MAX_SECS} elect_extra_e_one=${ELECT_EXTRA_E_ONE} e_one_max_secs=${E_ONE_MAX_SECS} scan_check_timeout=${SCAN_CHECK_TIMEOUT}"
-    echo "load_threads=${LOAD_THREADS} run_threads=${RUN_THREADS} scan_threads=${SCAN_THREADS} memory_gb=${CACHE_GB} heap_gb=${HEAP_GB} watch_secs=${WATCH_SECS} load_cl=ALL run_cl=QUORUM marker_byte=on values=ycsb_random"
+    echo "load_threads=${LOAD_THREADS} run_threads=${RUN_THREADS} scan_threads=${SCAN_THREADS} memory_gb=${CACHE_GB} heap_gb=${HEAP_GB} watch_secs=${WATCH_SECS} stall_secs=${STALL_SECS} stall_secs_e=${STALL_SECS_E} elect_run_initial_delay_min=${ELECT_RUN_INITIAL_DELAY_MIN} load_cl=ALL run_cl=QUORUM marker_byte=on values=ycsb_random"
     echo "tables=leveled_4MB_fanout10 compression=off caching=none read_repair=none compaction_mbps=${COMPACTION_MBPS} unthrottled_after_load=yes max_settle_hours=${MAX_SETTLE_HOURS}"
     echo "elect_cold_tier=${COLD_TIER_IP}:${COLD_TIER_PORT} elect_migration=off scan_check_samples=${SCAN_CHECK_SAMPLES}"
     SIZE=${SIZES[0]}; RECORDS=$(records_for "$SIZE")
@@ -1595,7 +1642,7 @@ while [ $# -gt 0 ]; do
 done
 if [ "$TEST_MODE" = "yes" ]; then
     FIXED_RECORDS=10000; MEASURE_OPS=2000; SCAN_OPS=200; WARMUP_MIN=2000
-    SCAN_CHECK_SAMPLES=5; POLL_SECS=5; ELECT_CODING_STABLE_POLLS=3; WATCH_SECS=5; HEAP_SAMPLE_SECS=10
+    SCAN_CHECK_SAMPLES=5; POLL_SECS=5; ELECT_CODING_STABLE_POLLS=3; WATCH_SECS=5; HEAP_SAMPLE_SECS=10; STALL_SECS=300; STALL_SECS_E=300
     RESULT_PREFIX=result_TEST_elect_compare
     echo ">>> TEST MODE: ${FIXED_RECORDS} records, ${MEASURE_OPS} ops (results are not meaningful)"
 fi

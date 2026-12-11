@@ -16,7 +16,16 @@
 #   6. read-only warmup until disk reads per operation settle
 #   7. B -> D (latest) -> E (scan) -> A -> F (RMW) -> C, one after another with
 #      no reload, restart or compaction/encoding wait in between
-#   8. save results and logs, stop, delete this build's data/ and logs/
+#   8. profile runs (B, A, C with Java Flight Recorder; not in the main numbers)
+#   9. save results and logs, stop, delete this build's data/ and logs/
+#
+# Extra data (EXTRA_DATA=yes, the same for both systems), to explain the results:
+#   during each workload: 5 s samples of CPU, disk, network packets, cgroup memory/CPU, pressure
+#     stall times and the Java process on every node and node0, and nodetool tpstats every 60 s
+#   before/after each workload: nodetool info (cache hits), gcstats, tpstats, netstats (messages);
+#     after: proxyhistograms, tablehistograms (SSTables per read), tablestats
+#   after the load, the warmup, each workload and at the end: bytes on disk and in the page cache
+#     for each SSTable component (Data, Partitions, Rows, Filter, ...)
 #
 # The script can pause after the first load and after the first size (both off now;
 # set PAUSE_AFTER_* below to yes to turn one on). Each pause needs Enter TWICE.
@@ -27,6 +36,8 @@
 #   bash run_small_objects.sh --resume DIR        continue after a stop (add --test for a test folder)
 #   bash run_small_objects.sh --load-test SYSTEM  compare load threads (cassandra or least)
 #   bash run_small_objects.sh --summarize DIR     make the tables again
+#   bash run_small_objects.sh --memory-gb N       memory limit per node instead of CACHE_GB (memory sweep)
+#   bash run_small_objects.sh --sizes "64 128"    only these sizes; give the same options again with --resume
 #   bash run_small_objects.sh --status [DIR]      progress of the latest (or given) run;
 #                                                 only reads files, safe at any time
 #     every minute: watch -n 60 bash run_small_objects.sh --status
@@ -43,7 +54,7 @@
 SYSTEMS=(cassandra least)           # order at every size
 
 DIR_cassandra=/mydata/baseBranch
-SHA_cassandra=56a7c3f76bd6220336272b9bea369497f99ac3ed
+SHA_cassandra=7163009bdbd8b5a921443f32fa01ed0a26a05379   # per-read INFO log line commented out (LEAST has none)
 TABLE_BIN_cassandra=create_table_rep_compr_on
 RF_cassandra=3
 
@@ -70,6 +81,14 @@ WARMUP_STEP=5000000                 # then batches of this size
 WARMUP_MAX=150000000                # stop the run if not settled by this many reads
 WARMUP_TOLERANCE=10                 # average of last 4 batches within this % of the 4 before ...
 WARMUP_NEAR_ZERO=200                # ... or all at or below this many disk bytes per read
+
+# -- Extra data for explaining the results (same for both systems) --------------
+EXTRA_DATA=yes                      # samplers, nodetool before/after, storage and page-cache breakdown, profiles
+SAMPLE_SECS=5                       # /proc and cgroup sample on every node and node0 during each workload
+TPSTATS_SECS=60                     # nodetool tpstats sample on every node during each workload
+PROFILE_WORKLOADS=(B A C)           # after the measured workloads: short runs with Java Flight Recorder
+PROFILE_OPS=1000000                 # operations per profile run (not used for the main numbers)
+JFR_SETTINGS=profile                # Java Flight Recorder settings (JDK's "profile": 10 ms CPU samples)
 
 # -- Checks and pauses --------------------------------------------------------
 MAX_MISSING_INSERTS=0.1             # % of records that may be missing after the load
@@ -162,6 +181,74 @@ def live_bytes(path):
     return v
 
 
+def nt_sections(path):
+    """nodetool_extra output -> {node: {section: text}}"""
+    res, node, sec = {}, None, None
+    if not os.path.exists(path):
+        return res
+    for line in open(path):
+        m = re.match(r"-- (node\d+) ", line)
+        if m:
+            node, sec = m[1], None
+            res[node] = {}
+            continue
+        m = re.match(r"### (\w+)", line)
+        if m and node:
+            sec = m[1]
+            res[node][sec] = ""
+            continue
+        if node and sec:
+            res[node][sec] += line
+    return res
+
+
+def nt_total(sections, sec, pattern, group):
+    """sum over nodes of one number found in a nodetool section; None if a node misses it"""
+    tot = 0
+    if not sections:
+        return None
+    for node in sections.values():
+        m = re.search(pattern, node.get(sec, ""), re.M)
+        if not m:
+            return None
+        tot += float(m[group])
+    return tot
+
+
+def nt_mean(sections, sec, pattern, group):
+    t = nt_total(sections, sec, pattern, group)
+    return None if t is None else t / len(sections)
+
+
+def storage(path):
+    """storage_extra output -> ({component: disk bytes}, {component: cached bytes}), all nodes together"""
+    disk, cached = {}, {}
+    if not os.path.exists(path):
+        return disk, cached
+    for line in open(path):
+        m = re.match(r"disk (\S+) (?:files=\d+ )?bytes=(\d+)", line)
+        if m:
+            disk[m[1]] = disk.get(m[1], 0) + int(m[2])
+        m = re.match(r"cached (\S+) res_bytes=(\d+)", line)
+        if m:
+            cached[m[1]] = cached.get(m[1], 0) + int(m[2])
+    return disk, cached
+
+
+INDEX_PARTS = ("Partitions.db", "Rows.db", "Index.db", "Summary.db")
+
+
+def cache_rows(m, path, label):
+    disk, cached = storage(path)
+    if disk.get("Data.db"):
+        m[f"Page cache: Data.db cached % ({label})"] = 100.0 * cached.get("Data.db", 0) / disk["Data.db"]
+    idx = sum(disk.get(c, 0) for c in INDEX_PARTS)
+    if idx:
+        m[f"Page cache: index files cached % ({label})"] = 100.0 * sum(cached.get(c, 0) for c in INDEX_PARTS) / idx
+    if disk.get("total"):
+        m[f"Page cache: all ycsb files cached GB ({label})"] = cached.get("total", 0) / 1e9
+
+
 def disk_per_op(before, after, ops):
     d = delta(snap(before), snap(after), "disk_read_sectors")
     if d is None:
@@ -244,6 +331,58 @@ def workload(outdir, system, name, ops, nodes):
         m["Server CPU %"] = 100.0 * busy / total
     m["Compaction written GB"] = (compaction_out(f("compaction_after")) - compaction_out(f("compaction_before"))) / 1e9
 
+    # Per operation (all nodes together), to explain the throughput difference
+    for key, label, scale in (("disk_read_sectors", "Per op: disk read bytes", 512),
+                              ("disk_write_sectors", "Per op: disk written bytes", 512),
+                              ("net_tx", "Per op: network bytes sent", 1),
+                              ("net_txp", "Per op: network packets sent", 1),
+                              ("cpu_busy", "Per op: server CPU ms (all cores)", 10),
+                              ("cg_cpu_usec", "Per op: Cassandra process CPU ms", 1 / 1000)):
+        d = delta(a, b, key)
+        if d is not None and ops:
+            m[label] = d * scale / ops
+    nb, na = nt_sections(f("nt_before")), nt_sections(f("nt_after"))
+    if na and nb and set(na) == set(nb):
+        def dlt(sec, pat, grp):
+            x, y = nt_total(nb, sec, pat, grp), nt_total(na, sec, pat, grp)
+            return None if x is None or y is None else y - x
+        for pool, label in (("ReadStage", "Per op: replica reads (ReadStage tasks)"),
+                            ("MutationStage", "Per op: replica writes (MutationStage tasks)"),
+                            ("Native-Transport-Requests", "Per op: client requests (native transport)")):
+            d = dlt("tpstats", rf"^{pool}\s+\d+\s+\d+\s+(\d+)", 1)
+            if d is not None and ops:
+                m[label] = d / ops
+        msgs = [dlt("netstats", rf"^{k} messages\s+\S+\s+\d+\s+(\d+)", 1) for k in ("Small", "Large")]
+        if None not in msgs and ops:
+            m["Per op: internode messages (small + large)"] = sum(msgs) / ops
+        for kind, hit_pat, label in (("Key", r"Key Cache\s*:.*?(\d+) hits, (\d+) requests", "Key cache hit %"),
+                                     ("Chunk", r"Chunk Cache\s*:.*?(\d+) misses, (\d+) requests", "Chunk cache hit %")):
+            x, r = dlt("info", hit_pat, 1), dlt("info", hit_pat, 2)
+            if x is not None and r:
+                m[label] = 100.0 * (x if kind == "Key" else r - x) / r
+        d = dlt("tpstats", r"^READ_REQ\s+(\d+)", 1)
+        if d is not None:
+            m["READ_REQ dropped"] = d
+    if na:
+        for k, label in (("READ_REQ", "read"), ("MUTATION_REQ", "write")):
+            # columns after "Dropped": 50% 95% 99% Max of the time waiting in the queue
+            for grp, q in ((1, "p50"), (3, "p99")):
+                v = nt_mean(na, "tpstats", rf"^{k}\s+\d+\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)", grp)
+                if v is not None:
+                    m[f"Replica {label} queue wait {q} us"] = v
+        gc_pat = r"^\s*([\d.]+)\s+([\d.]+)\s+([\d.]+)\s+([\d.NaN]+)\s+([\d.]+)\s+(\d+)"
+        gc_ms, gc_n, iv = nt_total(na, "gcstats", gc_pat, 3), nt_total(na, "gcstats", gc_pat, 6), nt_total(na, "gcstats", gc_pat, 1)
+        if gc_ms is not None:
+            m["GC time ms (all nodes)"] = gc_ms
+            m["GC collections (all nodes)"] = gc_n
+            if iv:
+                m["GC time % of wall time"] = 100.0 * gc_ms / iv
+        for pct in ("50%", "99%"):
+            v = nt_mean(na, "tablehistograms", rf"^{pct}\s+\S+\s+\S+\s+([\d.]+)", 1)
+            if v is not None:
+                m[f"SSTables per read {pct[:-1]}th pct"] = v
+    cache_rows(m, f("storage"), "after")
+
     tm = timers(f("breakdown"))
     if not tm:
         errors.append("no ycsb timers in the breakdown output")
@@ -279,7 +418,7 @@ def workload(outdir, system, name, ops, nodes):
     sys.exit(2 if errors else 0)
 
 
-def finish(outdir, system, nodes):
+def finish(outdir, system, nodes, records=None):
     nodes = int(nodes)
     res = {w: json.load(open(os.path.join(outdir, f"{w}.json"))) for w in ORDER}
     out = {"system": system, "warnings": [], "metrics": {}}
@@ -290,6 +429,12 @@ def finish(outdir, system, nodes):
         out["metrics"][f"Storage per node {label} GB"] = sum(v) / nodes / 1e9
         out["metrics"][f"Storage total {label} GB"] = sum(v) / 1e9
     out["metrics"]["Failed requests, all workloads"] = sum(r["metrics"]["Failed requests"] for r in res.values())
+    if records:
+        disk, _ = storage(os.path.join(outdir, "storage_after_load.txt"))
+        for c in ("Data.db", "Partitions.db", "Rows.db", "Filter.db", "total"):
+            if c in disk:
+                out["metrics"][f"Disk bytes per object after load: {c} (all replicas)"] = disk[c] / int(records)
+    cache_rows(out["metrics"], os.path.join(outdir, "warmup.storage"), "after warmup")
     load = open(os.path.join(outdir, "load.log")).read()
     out["metrics"]["Load inserts/s"] = float(re.findall(r"\[OVERALL\], Throughput\(ops/sec\), ([0-9.Ee+]+)", load)[-1])
     if system == "least":
@@ -349,7 +494,11 @@ def table(base):
               "F does 2 requests for each RMW, so do not compare its throughput with the other workloads.",
               "Workloads run one after another on the same data, so compare systems within a workload.",
               "Load uses CL=ALL: 3 acknowledgments for Cassandra, 5 for LEAST. It is not a fair insert test.",
-              "Encoding runs in the background. Its count for one workload can include work from the one before."]
+              "Encoding runs in the background. Its count for one workload can include work from the one before.",
+              "Per op rows: totals over all nodes divided by the workload's operations (E: scans).",
+              "Replica queue wait, SSTables per read and GC are from nodetool right after the workload.",
+              "Raw data per workload: <w>.ts/ (5 s samples, tpstats every 60 s), <w>.nt_before/after, <w>.storage.",
+              "profile/: extra B, A, C runs with Java Flight Recorder after the measured workloads (not in these tables)."]
     text = "\n".join(lines + notes) + "\n"
     open(os.path.join(base, "summary.txt"), "w").write(text)
     with open(os.path.join(base, "summary.csv"), "w", newline="") as fh:
@@ -829,6 +978,8 @@ line="$name disk_read_sectors=$1 disk_write_sectors=$2"
 set -- $(awk '/^cpu /{t = 0; for (i = 2; i <= 9; i++) t += $i; print t - $5 - $6, t; exit}' /proc/stat)
 line="$line cpu_busy=$1 cpu_total=$2"
 line="$line net_rx=$(cat /sys/class/net/$nic/statistics/rx_bytes) net_tx=$(cat /sys/class/net/$nic/statistics/tx_bytes)"
+line="$line net_rxp=$(cat /sys/class/net/$nic/statistics/rx_packets) net_txp=$(cat /sys/class/net/$nic/statistics/tx_packets)"
+line="$line $(sudo -n cat $cgroup/cpu.stat | awk '/^usage_usec /{printf "cg_cpu_usec=%s", $2}')"
 line="$line $(sudo -n cat $cgroup/memory.stat | awk '/^(pgmajfault|workingset_refault_file) /{printf "%s=%s ", $1, $2}')"
 echo "$line"
 EOF
@@ -852,6 +1003,160 @@ save_and_reset_timers() {       # output name prefix
         collect "$1.ecreadstats" "o=\$(${nt} ecreadstats) && echo \"\$o\" && ${nt} ecreadstats --reset > /dev/null" \
             || die "could not save and reset ecreadstats. See $1.ecreadstats"
     fi
+}
+
+# =============================================================================
+# Extra data (EXTRA_DATA=yes): same collection for both systems
+# =============================================================================
+# Sampler: one key=value line every SAMPLE_SECS (CPU, disk, network packets, cgroup memory and
+# CPU, pressure stall times, Java process CPU/threads/RSS) and, on the servers, nodetool tpstats
+# every TPSTATS_SECS. It only reads /proc and /sys files, so it costs almost nothing.
+sampler_body() {
+    cat << 'EOF'
+#!/bin/bash
+# so_sampler.sh interval outfile java_pattern cgroup_or_- disk_or_- ip tpstats_secs tpstats_out nodetool_or_-
+iv=$1; out=$2; pat=$3; cg=$4; dev=$5; addr=$6; tps=$7; tpout=$8; nt=$9
+nic=$(ip -o -4 addr show | awk -v a="$addr/" 'index($4, a) == 1 {print $2; exit}')
+ns=/sys/class/net/$nic/statistics
+rd() { cat "$1" 2> /dev/null || sudo -n cat "$1" 2> /dev/null; }
+last_tp=0
+while :; do
+    now=$(date +%s.%N)
+    l="t=$now"
+    l="$l $(awk '/^cpu /{printf "cpu_user=%s cpu_nice=%s cpu_sys=%s cpu_idle=%s cpu_iowait=%s cpu_irq=%s cpu_softirq=%s cpu_steal=%s", $2, $3, $4, $5, $6, $7, $8, $9}
+                 /^ctxt /{printf " ctxt=%s", $2} /^procs_running /{printf " procs_running=%s", $2}
+                 /^procs_blocked /{printf " procs_blocked=%s", $2}' /proc/stat)"
+    [ "$dev" != - ] && l="$l $(awk -v d="$dev" '$3 == d {printf "d_reads=%s d_rsect=%s d_rms=%s d_writes=%s d_wsect=%s d_wms=%s d_inflight=%s d_ioms=%s", $4, $6, $7, $8, $10, $11, $12, $13}' /proc/diskstats)"
+    l="$l n_rxb=$(cat $ns/rx_bytes) n_rxp=$(cat $ns/rx_packets) n_txb=$(cat $ns/tx_bytes) n_txp=$(cat $ns/tx_packets)"
+    if [ "$cg" != - ]; then
+        l="$l $(rd $cg/memory.stat | awk '/^(file|anon|active_file|inactive_file|workingset_refault_file|workingset_activate_file|pgmajfault|pgfault) /{printf "cg_%s=%s ", $1, $2}')"
+        l="$l cg_mem_current=$(rd $cg/memory.current) $(rd $cg/cpu.stat | awk '/^usage_usec /{printf "cg_cpu_usec=%s", $2}')"
+        for r in cpu memory io; do
+            l="$l $(rd $cg/$r.pressure | awk -v r=$r '{split($5, a, "="); printf "psi_%s_%s_us=%s ", r, $1, a[2]}')"
+        done
+    fi
+    pid=$(pgrep -f "$pat" | head -1)
+    if [ -n "$pid" ] && s=$(cat /proc/$pid/stat 2> /dev/null); then
+        s=${s##*) }; set -- $s
+        l="$l jvm_utime=${12} jvm_stime=${13} jvm_threads=${18} jvm_rss_kb=$(awk '/^VmRSS:/{print $2}' /proc/$pid/status)"
+        l="$l $(awk '/^(voluntary|nonvoluntary)_ctxt_switches:/{sub(":", "", $1); printf "jvm_main_%s=%s ", $1, $2}' /proc/$pid/status)"
+    fi
+    echo "$l" >> "$out"
+    t=${now%.*}
+    if [ "$nt" != - ] && [ "$tps" -gt 0 ] && [ $((t - last_tp)) -ge "$tps" ]; then
+        last_tp=$t
+        ( o=$("$nt" tpstats 2>&1); printf '=== t=%s\n%s\n' "$t" "$o" >> "$tpout" ) &
+    fi
+    sleep "$iv"
+done
+EOF
+}
+
+# Storage and page-cache breakdown of the ycsb data by SSTable component (Data, Partitions, Rows,
+# Filter, ...): files, bytes on disk, and bytes in the page cache (fincore). It shows how much of
+# each object is value and how much is per-row overhead, and how much of each part is cached.
+storage_body() {
+    cat << 'EOF'
+#!/bin/bash
+# so_storage.sh cassandra_dir
+cd "$1/data/data/ycsb" 2> /dev/null || { echo "no ycsb data in $1"; exit 0; }
+find . -path '*/snapshots' -prune -o -path '*/backups' -prune -o -name '*.db' -printf '%s %f\n' \
+    | awk '{n = split($2, a, "-"); c = a[n]; s[c] += $1; k[c]++; t += $1}
+           END {for (c in s) printf "disk %s files=%d bytes=%d\n", c, k[c], s[c]; printf "disk total bytes=%d\n", t}' | sort
+find . -path '*/snapshots' -prune -o -path '*/backups' -prune -o -name '*.db' -print0 \
+    | xargs -0 -r fincore --bytes --noheadings --output RES,FILE 2> /dev/null \
+    | awk '{n = split($2, a, "-"); c = a[n]; r[c] += $1; t += $1}
+           END {for (c in r) printf "cached %s res_bytes=%d\n", c, r[c]; printf "cached total res_bytes=%d\n", t}' | sort
+EOF
+}
+
+deploy_helpers() {   # copies the two helpers to every node and node0
+    local node
+    [ "$EXTRA_DATA" = "yes" ] || return 0
+    sampler_body > "$BASE/.so_sampler.sh"
+    for node in "${NODES[@]}"; do
+        { sampler_body; } | ssh "${SSH_USER}@$(node_ip "$node")" "cat > /tmp/so_sampler.sh" \
+            && storage_body | ssh "${SSH_USER}@$(node_ip "$node")" "cat > /tmp/so_storage.sh" \
+            || say "WARNING: could not copy the data helpers to node${node}"
+    done
+}
+
+samplers_start() {
+    local node
+    [ "$EXTRA_DATA" = "yes" ] || return 0
+    samplers_kill
+    for node in "${NODES[@]}"; do
+        remote "$node" "rm -f /tmp/so_ts.txt /tmp/so_tp.txt; nohup bash /tmp/so_sampler.sh ${SAMPLE_SECS} /tmp/so_ts.txt '[C]assandraDaemon' ${CGROUP} ${DATA_DEV} $(node_ip "$node") ${TPSTATS_SECS} /tmp/so_tp.txt ${CASS_DIR}/bin/nodetool > /dev/null 2>&1 < /dev/null &" \
+            || say "WARNING: could not start the sampler on node${node}"
+    done
+    rm -f "$BASE/.so_client_ts.txt"
+    # node0 (the YCSB client): is the client the bottleneck?
+    ( nohup bash "$BASE/.so_sampler.sh" "$SAMPLE_SECS" "$BASE/.so_client_ts.txt" '[Y]CSB|[y]csb' - - 10.10.1.1 0 - - > /dev/null 2>&1 < /dev/null & echo $! > "$BASE/.so_client_pid" )
+}
+
+samplers_kill() {   # the pattern has [s] so that pkill does not match its own command line
+    local node p
+    for node in "${NODES[@]}"; do timeout 20 ssh -n "${SSH_USER}@$(node_ip "$node")" "pkill -f '[s]o_sampler.sh'" > /dev/null 2>&1; done
+    p=$(cat "$BASE/.so_client_pid" 2> /dev/null) && [ -n "$p" ] && kill "$p" 2> /dev/null
+    rm -f "$BASE/.so_client_pid"
+}
+
+samplers_stop() {   # output prefix: writes <prefix>.ts/node<N>.txt, tpstats_node<N>.txt and client.txt
+    local node
+    [ "$EXTRA_DATA" = "yes" ] || return 0
+    samplers_kill
+    mkdir -p "$1.ts"
+    for node in "${NODES[@]}"; do
+        remote "$node" "cat /tmp/so_ts.txt" > "$1.ts/node${node}.txt" 2> /dev/null || say "WARNING: no samples from node${node}"
+        remote "$node" "cat /tmp/so_tp.txt 2> /dev/null; rm -f /tmp/so_ts.txt /tmp/so_tp.txt" > "$1.ts/tpstats_node${node}.txt" 2> /dev/null
+    done
+    mv "$BASE/.so_client_ts.txt" "$1.ts/client.txt" 2> /dev/null
+}
+
+# nodetool before/after a workload. gcstats reports the time since its last call, so the "after"
+# numbers cover exactly the workload. Cache and message counters are totals: use after - before.
+nodetool_extra() {  # output prefix, before|after
+    [ "$EXTRA_DATA" = "yes" ] || return 0
+    local nt="${CASS_DIR}/bin/nodetool" cmds="info gcstats tpstats netstats"
+    [ "$2" = "after" ] && cmds="$cmds proxyhistograms tablehistograms tablestats"
+    collect "$1.nt_$2" "for c in ${cmds}; do echo \"### \$c\"; case \$c in
+            tablehistograms) ${nt} tablehistograms ycsb usertable ;;
+            tablestats) ${nt} tablestats ycsb.usertable ;;
+            *) ${nt} \$c ;; esac; done" || say "WARNING: some nodetool output is missing in $1.nt_$2"
+}
+
+storage_extra() {   # output file
+    [ "$EXTRA_DATA" = "yes" ] || return 0
+    collect "$1" "bash /tmp/so_storage.sh ${CASS_DIR}" || say "WARNING: storage breakdown incomplete in $1"
+}
+
+# After the measured workloads: short runs with Java Flight Recorder on every node, for where the
+# time goes (CPU samples, locks, thread parking, socket and file I/O, allocation). These runs are
+# NOT used for the main numbers, so the recorder cannot change them.
+profile_runs() {
+    local w p node pid_cmd="pid=\$(pgrep -f '[C]assandraDaemon' | head -1) && [ -n \"\$pid\" ]"
+    [ "$EXTRA_DATA" = "yes" ] && [ "${#PROFILE_WORKLOADS[@]}" -gt 0 ] || return 0
+    mkdir -p "$OUT/profile"
+    for w in "${PROFILE_WORKLOADS[@]}"; do
+        phase "profile $w (Java Flight Recorder, not in the main numbers)"
+        p="$OUT/profile/$w"
+        collect "${p}.jfr_start" "${pid_cmd} && jcmd \$pid JFR.start name=so settings=${JFR_SETTINGS}" \
+            || { say "WARNING: could not start Java Flight Recorder for profile $w (see ${p}.jfr_start)"; continue; }
+        save_and_reset_timers "${p}.before" > /dev/null 2>&1
+        workload_args "$w" "$PROFILE_OPS"
+        samplers_start
+        snapshot "${p}.before"
+        ycsb run -threads "$WL_THREADS" "${WL_ARGS[@]}" > "${p}.log" 2>&1 || say "WARNING: profile run $w failed (see ${p}.log)"
+        snapshot "${p}.after"
+        samplers_stop "$p"
+        save_and_reset_timers "$p"
+        collect "${p}.jfr_stop" "${pid_cmd} && jcmd \$pid JFR.dump name=so filename=/tmp/so_${w}.jfr && jcmd \$pid JFR.stop name=so" \
+            || say "WARNING: could not save the Java Flight Recorder file for profile $w"
+        for node in "${NODES[@]}"; do
+            remote "$node" "gzip -c /tmp/so_${w}.jfr && rm -f /tmp/so_${w}.jfr" > "${p}.node${node}.jfr.gz" 2> /dev/null \
+                || { rm -f "${p}.node${node}.jfr.gz"; say "WARNING: no Java Flight Recorder file from node${node} for $w"; }
+        done
+    done
 }
 
 # =============================================================================
@@ -926,59 +1231,48 @@ warmup() {
     done
 }
 
-run_workload() {    # B D E A F or C
-    local w=$1 p="${OUT}/$1" ops=$MEASURE_OPS threads=$RUN_THREADS mix dist=uniform extra=()
+workload_args() {   # workload [ops]: sets WL_THREADS, WL_OPS and WL_ARGS (the YCSB -p options)
+    local w=$1 ops=${2:-$MEASURE_OPS} threads=$RUN_THREADS mix dist=uniform extra=()
     local rc_total=$RECORDS
     case "$w" in        # read update insert scan rmw
         B) mix=(0.95 0.05 0 0 0) ;;
         D) mix=(0.95 0 0.05 0 0); dist=latest ;;
         # E inserts after every key D could have used, and scans start at the loaded keys.
-        E) mix=(0 0 0.05 0.95 0); ops=$SCAN_OPS; threads=$SCAN_THREADS
+        E) mix=(0 0 0.05 0.95 0); ops=${2:-$SCAN_OPS}; threads=$SCAN_THREADS
            rc_total=$((RECORDS + MEASURE_OPS)); extra=(-p insertcount="$RECORDS") ;;
         A) mix=(0.5 0.5 0 0 0) ;;
         F) mix=(0.5 0 0 0 0.5) ;;
         C) mix=(1.0 0 0 0 0) ;;
         *) die "unknown workload $w" ;;
     esac
+    WL_THREADS=$threads
+    WL_OPS=$ops
+    WL_ARGS=(-p operationcount="$ops" -p recordcount="$rc_total" "${extra[@]}" -p fieldlength="$SIZE" -p cassandra.isEC=true
+        -p readproportion="${mix[0]}" -p updateproportion="${mix[1]}" -p insertproportion="${mix[2]}"
+        -p scanproportion="${mix[3]}" -p readmodifywriteproportion="${mix[4]}"
+        -p requestdistribution="$dist" -p maxscanlength="$MAX_SCAN_LENGTH" -p scanlengthdistribution=uniform
+        -p cassandra.writeconsistencylevel=QUORUM -p cassandra.readconsistencylevel=QUORUM)
+}
+
+run_workload() {    # B D E A F or C
+    local w=$1 p="${OUT}/$1"
+    workload_args "$w"
     collect_compaction "${p}.compaction_before"
+    nodetool_extra "$p" before
     snapshot "${p}.before"
-    ycsb run -threads "$threads" \
-        -p operationcount="$ops" -p recordcount="$rc_total" "${extra[@]}" -p fieldlength="$SIZE" -p cassandra.isEC=true \
-        -p readproportion="${mix[0]}" -p updateproportion="${mix[1]}" -p insertproportion="${mix[2]}" \
-        -p scanproportion="${mix[3]}" -p readmodifywriteproportion="${mix[4]}" \
-        -p requestdistribution="$dist" -p maxscanlength="$MAX_SCAN_LENGTH" -p scanlengthdistribution=uniform \
-        -p cassandra.writeconsistencylevel=QUORUM -p cassandra.readconsistencylevel=QUORUM \
+    samplers_start
+    ycsb run -threads "$WL_THREADS" "${WL_ARGS[@]}" \
         -p measurementtype=raw -p measurement.raw.output_file="${p}.scr" > "${p}.log" 2>&1 \
-        || die "workload $w failed. See ${p}.log"
+        || { samplers_kill; die "workload $w failed. See ${p}.log"; }
     snapshot "${p}.after"
+    samplers_stop "$p"
     check_nodes_up "workload $w"
     save_and_reset_timers "$p"
     collect "${p}.tpstats" "${CASS_DIR}/bin/nodetool tpstats; ${CASS_DIR}/bin/nodetool compactionstats" || say "WARNING: could not save tpstats after $w"
     collect_compaction "${p}.compaction_after"
-    analyze workload "$OUT" "$SYSTEM" "$w" "$ops" "${#NODES[@]}" || die "workload $w cannot be used (see above)"
-}
-
-save_logs() {       # folder; never stops the script
-    local node f
-    mkdir -p "$1"
-    for node in "${NODES[@]}"; do
-        f="$1/node${node}_system_logs.tar.gz"
-        if ! remote "$node" "cd ${CASS_DIR}/logs && tar -czf - system.log*" > "$f" 2> /dev/null; then
-            rm -f "$f"
-            say "WARNING: no system.log saved from node${node}"
-        fi
-    done
-}
-
-# If the script stopped after a finished run but before its data was deleted.
-finish_cleanup() {
-    [ -s "$BASE/cleanup_pending" ] || return 0
-    local keep=$SYSTEM
-    use_system "$(cat "$BASE/cleanup_pending")"
-    stop_nodes "${NODES[@]}"
-    delete_build_data
-    rm -f "$BASE/cleanup_pending"
-    [ -z "$keep" ] || use_system "$keep"
+    nodetool_extra "$p" after
+    storage_extra "${p}.storage"
+    analyze workload "$OUT" "$SYSTEM" "$w" "$WL_OPS" "${#NODES[@]}" || die "workload $w cannot be used (see above)"
 }
 
 # =============================================================================
@@ -1011,6 +1305,7 @@ run_one() {
 
     phase "start"
     fresh_start
+    deploy_helpers
     phase "load"
     load_data "$LOAD_THREADS"
     if [ "$SYSTEM" = "least" ]; then
@@ -1027,6 +1322,7 @@ run_one() {
     wait_for_compaction
     collect "$OUT/tablestats_after_load.txt" "${CASS_DIR}/bin/nodetool tablestats ycsb.usertable" || die "tablestats failed"
     collect "$OUT/load.breakdown" "${CASS_DIR}/bin/nodetool breakdown | awk '/keyspace|ycsb/'" || die "nodetool breakdown failed"
+    storage_extra "$OUT/storage_after_load.txt"
     say "storage after load: $(awk '/Space used \(live\)/{s += $NF; n++} END{if (n) printf "%.2f GB per node", s / n / 1e9}' "$OUT/tablestats_after_load.txt")"
     [ "$PAUSE_AFTER_FIRST_LOAD" = "yes" ] && pause_once paused_after_first_load \
         "the first load (${SIZE} B ${SYSTEM}) is done. Check $OUT/load.log, table.cql and tablestats_after_load.txt. If you stop now, --resume will load this again."
@@ -1038,13 +1334,16 @@ run_one() {
     phase "warmup"
     warmup
     save_and_reset_timers "$OUT/warmup"
+    storage_extra "$OUT/warmup.storage"
     for w in "${WORKLOADS[@]}"; do
         phase "workload $w"
         run_workload "$w"
     done
     phase "save results"
     collect "$OUT/tablestats_end.txt" "${CASS_DIR}/bin/nodetool tablestats ycsb.usertable" || die "tablestats failed"
-    analyze finish "$OUT" "$SYSTEM" "${#NODES[@]}" || die "could not finish the results in ${OUT}"
+    storage_extra "$OUT/storage_end.txt"
+    analyze finish "$OUT" "$SYSTEM" "${#NODES[@]}" "$RECORDS" || die "could not finish the results in ${OUT}"
+    profile_runs
     cpu_mhz_summary "${SIZE}B_${SYSTEM}" > "$OUT/cpu_mhz.txt"
     say "CPU during the workloads: $(cat "$OUT/cpu_mhz.txt")"
     stop_nodes "${NODES[@]}"
@@ -1212,11 +1511,14 @@ print_settings() {
     echo "warmup_first=${WARMUP_FIRST} step=${WARMUP_STEP} max=${WARMUP_MAX} tolerance_pct=${WARMUP_TOLERANCE} near_zero=${WARMUP_NEAR_ZERO}"
     echo "max_missing_inserts_pct=${MAX_MISSING_INSERTS} min_encoded_pct=${MIN_ENCODED}"
     echo "cpu_mode=${CPU_MODE}"
+    echo "extra_data=${EXTRA_DATA} sample_secs=${SAMPLE_SECS} tpstats_secs=${TPSTATS_SECS} profile_workloads=${PROFILE_WORKLOADS[*]} profile_ops=${PROFILE_OPS} jfr_settings=${JFR_SETTINGS}"
     echo "commonworkload=$(md5sum < commonworkload | cut -d' ' -f1)"
 }
 
 RESUME_DIR=""
 LOAD_TEST_SYSTEM=""
+MEMORY_OVERRIDE=""
+SIZES_OVERRIDE=""
 SYSTEM=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -1225,6 +1527,8 @@ while [ $# -gt 0 ]; do
         --load-test) [[ "${2:-}" =~ ^(cassandra|least)$ ]] || die "usage: $0 --load-test cassandra|least"; LOAD_TEST_SYSTEM=$2; shift ;;
         --summarize) [ -d "${2:-}" ] || die "usage: $0 --summarize DIR"; analyze table "${2%/}"; exit $? ;;
         --status)    status_main "${2:-}"; exit $? ;;
+        --memory-gb) [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "usage: $0 --memory-gb N"; MEMORY_OVERRIDE=$2; shift ;;
+        --sizes)     [[ "${2:-}" =~ ^[1-9][0-9]*( [1-9][0-9]*)*$ ]] || die "usage: $0 --sizes \"64 128\""; SIZES_OVERRIDE=$2; shift ;;
         *) die "unknown option '$1'" ;;
     esac
     shift
@@ -1235,8 +1539,12 @@ if [ "$TEST_MODE" = "yes" ]; then
     LOAD_TEST_RECORDS=10000
     POLL_SECS=5
     RESULT_PREFIX=result_TEST_small_objects
+    PROFILE_OPS=2000
     echo ">>> TEST MODE: sizes ${SIZES[*]}, ${FIXED_RECORDS} records, ${MEASURE_OPS} ops (results are not meaningful)"
 fi
+[ -z "$MEMORY_OVERRIDE" ] || CACHE_GB=$MEMORY_OVERRIDE
+[ -z "$SIZES_OVERRIDE" ] || read -r -a SIZES <<< "$SIZES_OVERRIDE"
+[ "$CACHE_GB" -le 60 ] || die "--memory-gb ${CACHE_GB}: the nodes have 62 GB of RAM"
 [ -z "$LOAD_TEST_SYSTEM" ] || { load_test "$LOAD_TEST_SYSTEM"; exit 0; }
 
 check_settings "${SYSTEMS[@]}"
@@ -1293,7 +1601,7 @@ echo $$ > "$BASE/.pid"              # for --status
 # Started in a subshell, so it is not a child of this script: the plain "wait" in
 # stop_nodes and snapshot must not wait for it. It stops by itself when this script ends.
 ( cpu_sampler $$ > /dev/null 2>&1 & echo $! > "$BASE/.cpu_sampler_pid" )
-trap 'p=$(cat "$BASE/.cpu_sampler_pid" 2> /dev/null); [ -n "$p" ] && { pkill -P "$p" 2> /dev/null; kill "$p" 2> /dev/null; }; rm -f "$BASE/.cpu_sampler_pid" "$BASE/.pid"' EXIT
+trap 'samplers_kill > /dev/null 2>&1; p=$(cat "$BASE/.cpu_sampler_pid" 2> /dev/null); [ -n "$p" ] && { pkill -P "$p" 2> /dev/null; kill "$p" 2> /dev/null; }; rm -f "$BASE/.cpu_sampler_pid" "$BASE/.pid"' EXIT
 
 for size in "${SIZES[@]}"; do
     for s in "${SYSTEMS[@]}"; do run_one "$size" "$s"; done

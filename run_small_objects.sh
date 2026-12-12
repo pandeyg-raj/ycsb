@@ -1326,6 +1326,30 @@ run_workload() {    # B D E A F or C
     analyze workload "$OUT" "$SYSTEM" "$w" "$WL_OPS" "${#NODES[@]}" || die "workload $w cannot be used (see above)"
 }
 
+save_logs() {       # folder; never stops the script
+    local node f
+    mkdir -p "$1"
+    for node in "${NODES[@]}"; do
+        f="$1/node${node}_system_logs.tar.gz"
+        if ! remote "$node" "cd ${CASS_DIR}/logs && tar -czf - system.log*" > "$f" 2> /dev/null; then
+            rm -f "$f"
+            say "WARNING: no system.log saved from node${node}"
+        fi
+    done
+}
+
+# If the script stopped after a finished run but before its data was deleted.
+finish_cleanup() {
+    [ -s "$BASE/cleanup_pending" ] || return 0
+    local keep=$SYSTEM
+    use_system "$(cat "$BASE/cleanup_pending")"
+    stop_nodes "${NODES[@]}"
+    delete_build_data
+    rm -f "$BASE/cleanup_pending"
+    [ -z "$keep" ] || use_system "$keep"
+}
+
+
 # =============================================================================
 # One run: one system at one size
 # =============================================================================

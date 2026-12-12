@@ -140,8 +140,8 @@ SCAN_CHECK_TIMEOUT=120              # s per cqlsh query (ELECT's QUORUM scans ca
 # ELECT counts as a full copy, as in old/run_breakdown_cachemiss_elect.sh.
 HEAP_GB=12                          # all three systems (see "Heap" at the top)
 LIMIT_FROM_START=no                 # yes (--limit-from-start): every system starts inside the memory limit
-                                    # before the load and is never restarted; before the warmup the script
-                                    # flushes and evicts the data files from the page cache instead
+                                    # before the load, with an empty page cache, and is never restarted;
+                                    # the warmup starts from whatever the load left in the page cache
 WARMUP_MIN=1000000
 
 # -- Watching the nodes during workloads --------------------------------------
@@ -974,7 +974,7 @@ fresh_start() {
     fi
     for node in "${NODES[@]}"; do
         if [ "$LIMIT_FROM_START" = "yes" ]; then
-            start_in_limit "$node" no
+            start_in_limit "$node" yes      # empty the page cache once, before the load
         else
             remote "$node" "$(start_cmd)"
         fi
@@ -1008,18 +1008,15 @@ check_in_limit() {  # node
         || die "node${1}: Cassandra is not inside the ${CGROUP##*/} cgroup"
 }
 
-# --limit-from-start: instead of the restart. Flush the memtables and evict the data files from
-# the page cache, so the warmup starts from disk as after a restart. Files the process has mapped
-# may stay partly cached; cached_before_warmup.txt records how much.
-cold_reads_without_restart() {
+# --limit-from-start: instead of the restart. The page cache was emptied only when the system first
+# started (before the load); here the warmup starts from whatever the load left in the cache, as in
+# a running system. Only record how much is cached, and check every process is still in the limit.
+before_warmup_without_restart() {
     local node
-    collect "$OUT/flush_before_warmup.txt" "${CASS_DIR}/bin/nodetool flush" || die "flush failed. See $OUT/flush_before_warmup.txt"
-    wait_for_compaction
-    collect "$OUT/evict.txt" "cd ${CASS_DIR} && vmtouch -e data/ | tail -3; sudo -n cat ${CGROUP}/memory.stat | grep -E '^(anon|file|active_file|inactive_file) '" \
-        || die "could not evict the data files from the page cache. See $OUT/evict.txt"
-    collect "$OUT/cached_before_warmup.txt" "cd ${CASS_DIR} && vmtouch data/ | tail -4" || say "WARNING: could not measure the page cache before the warmup"
+    collect "$OUT/cached_before_warmup.txt" "cd ${CASS_DIR} && vmtouch data/ | tail -4; sudo -n cat ${CGROUP}/memory.stat | grep -E '^(anon|file|active_file|inactive_file) '" \
+        || say "WARNING: could not measure the page cache before the warmup"
     for node in "${NODES[@]}"; do check_in_limit "$node"; done
-    say "no restart (--limit-from-start): flushed and evicted the page cache; resident before warmup: $(grep -h 'Resident Pages' "$OUT/cached_before_warmup.txt" | awk '{print $NF}' | tr '\n' ' ')"
+    say "no restart (--limit-from-start); resident before warmup: $(grep -h 'Resident Pages' "$OUT/cached_before_warmup.txt" | awk '{print $NF}' | tr '\n' ' ')"
 }
 
 # One node at a time, page cache cleared, 32 GB limit.
@@ -1511,8 +1508,8 @@ run_one() {
         "the first load (${SYSTEM}) is done. Check $OUT/load.log, table.cql and tablestats_after_load.txt. If you stop now, --resume will load this again."
 
     if [ "$LIMIT_FROM_START" = "yes" ]; then
-    phase "flush and evict the page cache (no restart)"
-    cold_reads_without_restart
+    phase "check the memory limit (no restart)"
+    before_warmup_without_restart
     else
     phase "restart with ${CACHE_GB} GB"
     if [ "$SYSTEM" = "elect" ]; then
@@ -1672,7 +1669,7 @@ print_settings() {
     echo "max_missing_inserts_pct=${MAX_MISSING_INSERTS} min_encoded_pct=${MIN_ENCODED}"
     echo "cpu_mode=${CPU_MODE}"
     echo "commonworkload=$(md5sum < commonworkload | cut -d' ' -f1)"
-    [ "$LIMIT_FROM_START" = "yes" ] && echo "limit_from_start=yes (${CACHE_GB} GB from before the load, no restart, no coldStartup backup/reload)"
+    [ "$LIMIT_FROM_START" = "yes" ] && echo "limit_from_start=yes (${CACHE_GB} GB from before the load, page cache emptied only before the load, no restart, no coldStartup backup/reload)"
     return 0
 }
 RESUME_DIR=""

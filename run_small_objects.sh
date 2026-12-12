@@ -2,7 +2,7 @@
 # =============================================================================
 # run_small_objects.sh
 #
-# Small object experiment: regular Cassandra vs LEAST, 50 GB of values
+# Small object experiment: regular Cassandra vs LEAST, 60 GB of values
 # (one full copy, without keys or replicas), 32 GB memory limit, ONE round.
 #
 # Order: 512 B, 256 B, 128 B, 64 B. At each size: cassandra, then least.
@@ -65,7 +65,7 @@ RF_least=5
 
 # -- Workload -----------------------------------------------------------------
 SIZES=(512 256 128 64)              # object sizes in bytes
-DB_BYTES=50000000000                # values in one full copy: records = DB_BYTES / size
+DB_BYTES=60000000000                # values in one full copy: records = DB_BYTES / size
 FIXED_RECORDS=0                     # 0 = use DB_BYTES (--test sets this)
 MEASURE_OPS=5000000                 # B, D, A, F and C
 SCAN_OPS=500000                     # E

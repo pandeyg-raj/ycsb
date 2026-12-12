@@ -76,7 +76,7 @@ DEFAULT_LOAD_THREADS=32                # Dec 3 run used 32 (8 made the 64 B load
 WORKLOADS=(B D E A F C)
 
 # -- Warmup (same rules for both systems) ---------------------------------------
-WARMUP_THREADS=32                   # warmup only (not measured); same for both systems
+WARMUP_THREADS=16                   # warmup only (not measured); same for both systems
 WARMUP_HEAP_GB=8                    # heap inside the memory limit (Cassandra's automatic 8 GB)
 WARMUP_MIN=1000000                  # at least this many warmup reads
 WARMUP_BATCH=20000000               # warmup runs in batches of this many reads (disk bytes per read recorded per batch)

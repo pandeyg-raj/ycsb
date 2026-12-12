@@ -72,7 +72,7 @@ SCAN_OPS=500000                     # E
 MAX_SCAN_LENGTH=50
 RUN_THREADS=8                       # warmup, B, D, A, F and C
 SCAN_THREADS=2                      # E only: each scan reads many rows, so use fewer threads
-DEFAULT_LOAD_THREADS=8
+DEFAULT_LOAD_THREADS=32                # Dec 3 run used 32 (8 made the 64 B loads take ~25 h each)
 WORKLOADS=(B D E A F C)
 
 # -- Warmup (same rules for both systems) ---------------------------------------

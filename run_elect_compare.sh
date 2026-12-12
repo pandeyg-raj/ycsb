@@ -139,6 +139,9 @@ SCAN_CHECK_TIMEOUT=120              # s per cqlsh query (ELECT's QUORUM scans ca
 # WARMUP_MIN. Bytes per copy: the value size; for LEAST a third of it (3+2 coding).
 # ELECT counts as a full copy, as in old/run_breakdown_cachemiss_elect.sh.
 HEAP_GB=12                          # all three systems (see "Heap" at the top)
+LIMIT_FROM_START=no                 # yes (--limit-from-start): every system starts inside the memory limit
+                                    # before the load and is never restarted; before the warmup the script
+                                    # flushes and evicts the data files from the page cache instead
 WARMUP_MIN=1000000
 
 # -- Watching the nodes during workloads --------------------------------------
@@ -970,8 +973,13 @@ fresh_start() {
         set_elect_size_settings
     fi
     for node in "${NODES[@]}"; do
-        remote "$node" "$(start_cmd)"
+        if [ "$LIMIT_FROM_START" = "yes" ]; then
+            start_in_limit "$node" no
+        else
+            remote "$node" "$(start_cmd)"
+        fi
         wait_un "$node"
+        [ "$LIMIT_FROM_START" = "yes" ] && check_in_limit "$node"
     done
     wait_cluster_ready
     # every ELECT node has started by now: its coding begins initial_delay minutes later
@@ -980,6 +988,38 @@ fresh_start() {
     "${BIN_DIR}/${TABLE_BIN}" > "${OUT}/create_table.log" 2>&1 < /dev/null || die "create table failed. See ${OUT}/create_table.log"
     check_rf
     save_table_and_configs
+}
+
+# Start one node inside the memory limit (cgroup), optionally evicting its data files first.
+start_in_limit() {  # node, evict (yes|no)
+    local bytes=$((CACHE_GB * 1024 * 1024 * 1024)) evict=":"
+    [ "$2" = "yes" ] && evict="vmtouch -e data/ > /dev/null 2>&1"
+    remote "$1" "cd ${CASS_DIR} && mkdir -p logs && \
+        echo ${bytes} | sudo tee ${CGROUP}/memory.max > /dev/null && \
+        echo \$\$ | sudo tee ${CGROUP}/cgroup.procs > /dev/null && \
+        ${evict} && \
+        $(start_cmd | sed 's/^cd [^&]*&& //')" || die "could not start node${1} with the ${CACHE_GB} GB limit"
+}
+
+check_in_limit() {  # node
+    local bytes=$((CACHE_GB * 1024 * 1024 * 1024))
+    [ "$(remote "$1" "cat ${CGROUP}/memory.max")" = "$bytes" ] || die "node${1}: memory.max is not ${bytes}"
+    remote "$1" "for p in \$(pgrep -f '[C]assandraDaemon'); do grep -qF '/${CGROUP##*/}' /proc/\$p/cgroup && exit 0; done; exit 1" \
+        || die "node${1}: Cassandra is not inside the ${CGROUP##*/} cgroup"
+}
+
+# --limit-from-start: instead of the restart. Flush the memtables and evict the data files from
+# the page cache, so the warmup starts from disk as after a restart. Files the process has mapped
+# may stay partly cached; cached_before_warmup.txt records how much.
+cold_reads_without_restart() {
+    local node
+    collect "$OUT/flush_before_warmup.txt" "${CASS_DIR}/bin/nodetool flush" || die "flush failed. See $OUT/flush_before_warmup.txt"
+    wait_for_compaction
+    collect "$OUT/evict.txt" "cd ${CASS_DIR} && vmtouch -e data/ | tail -3; sudo -n cat ${CGROUP}/memory.stat | grep -E '^(anon|file|active_file|inactive_file) '" \
+        || die "could not evict the data files from the page cache. See $OUT/evict.txt"
+    collect "$OUT/cached_before_warmup.txt" "cd ${CASS_DIR} && vmtouch data/ | tail -4" || say "WARNING: could not measure the page cache before the warmup"
+    for node in "${NODES[@]}"; do check_in_limit "$node"; done
+    say "no restart (--limit-from-start): flushed and evicted the page cache; resident before warmup: $(grep -h 'Resident Pages' "$OUT/cached_before_warmup.txt" | awk '{print $NF}' | tr '\n' ' ')"
 }
 
 # One node at a time, page cache cleared, 32 GB limit.
@@ -1470,6 +1510,10 @@ run_one() {
     [ "$PAUSE_AFTER_FIRST_LOAD" = "yes" ] && pause_once paused_after_first_load \
         "the first load (${SYSTEM}) is done. Check $OUT/load.log, table.cql and tablestats_after_load.txt. If you stop now, --resume will load this again."
 
+    if [ "$LIMIT_FROM_START" = "yes" ]; then
+    phase "flush and evict the page cache (no restart)"
+    cold_reads_without_restart
+    else
     phase "restart with ${CACHE_GB} GB"
     if [ "$SYSTEM" = "elect" ]; then
         # Its maps go to <start folder>/data/inMemoryData/ (ECNetutils.getInMemoryDataDir)
@@ -1481,6 +1525,7 @@ run_one() {
     fi
     collect "$OUT/drain.txt" "${CASS_DIR}/bin/nodetool drain" || die "drain failed. See $OUT/drain.txt"
     restart_with_limit      # ELECT: also coldStartup reload on each node
+    fi
     check_running_build
     phase "warmup"
     warmup || { system_failed "$FAIL_REASON"; return 0; }
@@ -1627,12 +1672,15 @@ print_settings() {
     echo "max_missing_inserts_pct=${MAX_MISSING_INSERTS} min_encoded_pct=${MIN_ENCODED}"
     echo "cpu_mode=${CPU_MODE}"
     echo "commonworkload=$(md5sum < commonworkload | cut -d' ' -f1)"
+    [ "$LIMIT_FROM_START" = "yes" ] && echo "limit_from_start=yes (${CACHE_GB} GB from before the load, no restart, no coldStartup backup/reload)"
+    return 0
 }
 RESUME_DIR=""
 SYSTEM=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --test)      TEST_MODE=yes ;;
+        --limit-from-start) LIMIT_FROM_START=yes ;;
         --resume)    [ -n "${2:-}" ] || die "usage: $0 [--test] --resume DIR"; RESUME_DIR=${2%/}; shift ;;
         --summarize) [ -d "${2:-}" ] || die "usage: $0 --summarize DIR"; analyze table "${2%/}"; exit $? ;;
         --status)    status_main "${2:-}"; exit $? ;;

@@ -15,14 +15,19 @@
 #   1. stop all Cassandra/ELECT processes, delete this build's data/ and logs/
 #      (ELECT: also restart and empty its cold tier)
 #   2. start the build, create the tables, check the running build and the RF
-#   3. load (CL=ALL, no memory limit); failed inserts are retried
-#   4. wait until the background work after the load is done (compaction unthrottled
-#      during this wait only; LEAST: encoding; ELECT: coding, which only starts
-#      initial_delay MINUTES after ELECT started); save storage
-#   5. drain, stop, clear the page cache, start with the 32 GB limit. ELECT keeps its
-#      erasure-coding bookkeeping only in memory, so before the drain it is saved
-#      ("nodetool coldStartup backup") and after the restart loaded again
-#      ("nodetool coldStartup reload"), as ELECT's own scripts do
+#   3. load (CL=ALL); failed inserts are retried
+#   DEFAULT (NO_WAIT=yes, LIMIT_FROM_START=yes), as a running deployment:
+#   4. every system starts inside the 32 GB limit with an empty page cache (step 2) and
+#      is never restarted. ELECT codes from the start (initial_delay 0; its tasks run every
+#      minute and code last-level SSTables at least task_delay = 1 min old), as LEAST
+#      encodes on write. No wait after the load: storage is saved right after it, and
+#      storage_timeline.txt records disk use (and ELECT's parity files) every minute
+#      from the start of the load to the end of the run
+#   5. (nothing: no flush, no wait, no restart)
+#   OLD METHOD (NO_WAIT=no, LIMIT_FROM_START=no): load with no memory limit, wait until
+#      LEAST's encoding / ELECT's coding (initial_delay from ELECT's formula) and
+#      compaction are done, drain, restart with the 32 GB limit (ELECT: coldStartup
+#      backup before and reload after the restart)
 #   6. read-only warmup, fixed size as in the paper's scripts:
 #      (32 GB - heap) / bytes per copy, at most the record count, at least 1M
 #   7. B -> D (latest) -> A -> F (RMW) -> C -> E (scan), one after another with
@@ -139,9 +144,13 @@ SCAN_CHECK_TIMEOUT=120              # s per cqlsh query (ELECT's QUORUM scans ca
 # WARMUP_MIN. Bytes per copy: the value size; for LEAST a third of it (3+2 coding).
 # ELECT counts as a full copy, as in old/run_breakdown_cachemiss_elect.sh.
 HEAP_GB=12                          # all three systems (see "Heap" at the top)
-LIMIT_FROM_START=no                 # yes (--limit-from-start): every system starts inside the memory limit
-                                    # before the load, with an empty page cache, and is never restarted;
-                                    # the warmup starts from whatever the load left in the page cache
+LIMIT_FROM_START=yes                # every system starts inside the memory limit before the load, with an
+                                    # empty page cache, and is never restarted; the warmup starts from
+                                    # whatever the load left in the page cache
+NO_WAIT=yes                         # no wait for encoding/coding/compaction after the load; ELECT codes
+                                    # from the start (initial_delay ELECT_NOWAIT_INITIAL_DELAY_MIN)
+ELECT_NOWAIT_INITIAL_DELAY_MIN=0    # minutes; LEAST encodes on write, so ELECT starts at once too
+STORAGE_TIMELINE_SECS=60            # disk use (and ELECT's parity files) on every node, whole run
 WARMUP_MIN=1000000
 
 # -- Watching the nodes during workloads --------------------------------------
@@ -473,9 +482,9 @@ def table(base):
               "Heap: heap_gb (settings.txt) for all three, the heap of ELECT's own setup script; with the automatic",
               "  8 GB ELECT ran out of heap in workload A. The 32 GB limit per node includes the heap.",
               "<workload>.heap in each system folder: heap use of every node during the workload.",
-              "ELECT: initial_delay is set to elect_run_initial_delay_min (settings.txt) before the 32 GB restart, so its",
-              "  coding and parity-update tasks run every minute during the workloads (with the load's value they would",
-              "  not run for hours after the restart, and the parity-update queues filled the heap).",
+              "no_wait=yes (settings.txt): all systems start inside the 32 GB limit, load and run the workloads with no",
+              "  wait and no restart. ELECT codes from the start (initial_delay 0) while LEAST encodes on write, so ELECT",
+              "  may still be coding during the workloads: see storage_timeline.txt (disk use and parity files per minute).",
               "Scan check: YCSB-style scans whose rows differ from the same scan bounded to one token range.",
               "If a system's scan check shows WRONG rows, its E numbers measure wrong answers."]
     text = "\n".join(lines + notes) + "\n"
@@ -617,7 +626,10 @@ elect_size_settings() {
     while [ "$count" -lt "$target" ]; do count=$((count * ELECT_FANOUT)); level=$((level + 1)); done   # treeSizeEstimation
     [ "$level" -lt 2 ] && level=2       # tiny test data: keep ELECT's default of 2 levels
     c=$((64 * 4 / ELECT_SSTABLE_MB))    # concurrentEC
-    echo "max_level_count=${level} initial_delay=$(awk -v d="$(elect_data_gib)" 'BEGIN{printf "%.0f", d * 8 + 3}') concurrent_ec=${c} max_send_sstables=$((c / 2))"
+    local delay
+    if [ "$NO_WAIT" = "yes" ]; then delay=$ELECT_NOWAIT_INITIAL_DELAY_MIN
+    else delay=$(awk -v d="$(elect_data_gib)" 'BEGIN{printf "%.0f", d * 8 + 3}'); fi
+    echo "max_level_count=${level} initial_delay=${delay} concurrent_ec=${c} max_send_sstables=$((c / 2))"
 }
 # Writes them into conf/elect.yaml on every node (ELECT must be stopped) and checks them.
 set_elect_size_settings() {
@@ -1164,6 +1176,30 @@ wait_for_elect_coding() {
     return 0
 }
 
+# Every STORAGE_TIMELINE_SECS: "epoch nodeN bytes=<data + ELECT parity> parity_files=<N>" per node.
+storage_timeline_loop() {
+    local node cmd
+    cmd='cd '"${CASS_DIR}"'/data && b=$(du -sb data/ycsb $(ls -d localParityHashes receivedParityHashes 2>/dev/null) 2>/dev/null | awk '"'"'{s += $1} END{print s + 0}'"'"') && p=$( (find localParityHashes receivedParityHashes -type f 2>/dev/null || true) | wc -l) && echo "bytes=${b} parity_files=${p}"'
+    while :; do
+        for node in "${NODES[@]}"; do
+            echo "$(date +%s) node${node} $(timeout 50 ssh -n "${SSH_USER}@$(node_ip "$node")" "$cmd" 2> /dev/null)" &
+        done
+        wait
+        sleep "$STORAGE_TIMELINE_SECS"
+    done
+}
+storage_timeline_start() {
+    storage_timeline_stop
+    ( storage_timeline_loop >> "$OUT/storage_timeline.txt" 2> /dev/null & echo $! > "$BASE/.storage_timeline_pid" )
+}
+storage_timeline_stop() {
+    local p
+    p=$(cat "$BASE/.storage_timeline_pid" 2> /dev/null) || return 0
+    [ -n "$p" ] && { pkill -P "$p" 2> /dev/null; kill "$p" 2> /dev/null; }
+    rm -f "$BASE/.storage_timeline_pid"
+    return 0
+}
+
 # Storage: tablestats (live SSTables) and the bytes on disk (data, and ELECT's parity).
 save_storage() {    # tag
     local cmd
@@ -1441,6 +1477,7 @@ system_failed() {   # reason
             >> "$OUT/oom_at_failure.txt" 2>&1
     done
     cpu_mhz_summary "${SIZE}B_${SYSTEM}" > "$OUT/cpu_mhz.txt"
+    storage_timeline_stop
     stop_nodes "${NODES[@]}"
     save_logs "$OUT/logs"
     phase "failed"
@@ -1453,7 +1490,7 @@ system_failed() {   # reason
 # One run: one system at one size
 # =============================================================================
 run_one() {
-    local w ok
+    local w ok now
     SIZE=$1
     use_system "$2"
     OUT="$BASE/${SYSTEM}"
@@ -1480,8 +1517,24 @@ run_one() {
 
     phase "start"
     fresh_start
+    storage_timeline_start
     phase "load"
     load_data "$LOAD_THREADS"
+    if [ "$NO_WAIT" = "yes" ]; then
+    phase "right after the load (no wait)"
+    collect "$OUT/throughput.txt" "${CASS_DIR}/bin/nodetool setcompactionthroughput ${COMPACTION_MBPS} && ${CASS_DIR}/bin/nodetool getcompactionthroughput" \
+        || die "could not set compaction to ${COMPACTION_MBPS} MiB/s"
+    if [ "$SYSTEM" = "least" ]; then
+        now=$(encodings_now) && say "LEAST encodings right after the load: ${now} of $((5 * RECORDS)) ($(awk -v a="$now" -v b=$((5 * RECORDS)) 'BEGIN{printf "%.2f", 100 * a / b}')%)"
+    fi
+    if [ "$SYSTEM" = "elect" ]; then
+        now=$(elect_coding_state) && say "ELECT right after the load: parity_files=${now% *} replica_tree_bytes=${now#* }"
+    fi
+    save_storage after_load
+    if [ "$SYSTEM" != "elect" ]; then
+        collect "$OUT/load.breakdown" "${CASS_DIR}/bin/nodetool breakdown | awk '/keyspace|ycsb/'" || die "nodetool breakdown failed"
+    fi
+    else
     phase "flush and wait (compaction unthrottled)"
     collect "$OUT/flush.txt" "${CASS_DIR}/bin/nodetool flush" || die "flush failed. See $OUT/flush.txt"
     collect "$OUT/throughput.txt" "${CASS_DIR}/bin/nodetool setcompactionthroughput 0" || die "could not unthrottle compaction"
@@ -1503,6 +1556,7 @@ run_one() {
     save_storage after_load
     if [ "$SYSTEM" != "elect" ]; then
         collect "$OUT/load.breakdown" "${CASS_DIR}/bin/nodetool breakdown | awk '/keyspace|ycsb/'" || die "nodetool breakdown failed"
+    fi
     fi
     [ "$PAUSE_AFTER_FIRST_LOAD" = "yes" ] && pause_once paused_after_first_load \
         "the first load (${SYSTEM}) is done. Check $OUT/load.log, table.cql and tablestats_after_load.txt. If you stop now, --resume will load this again."
@@ -1545,6 +1599,7 @@ run_one() {
     analyze finish "$OUT" "$SYSTEM" "${#NODES[@]}" || die "could not finish the results in ${OUT}"
     cpu_mhz_summary "${SIZE}B_${SYSTEM}" > "$OUT/cpu_mhz.txt"
     say "CPU during the workloads: $(cat "$OUT/cpu_mhz.txt")"
+    storage_timeline_stop
     stop_nodes "${NODES[@]}"
     save_logs "$OUT/logs"
     phase "done"
@@ -1669,15 +1724,13 @@ print_settings() {
     echo "max_missing_inserts_pct=${MAX_MISSING_INSERTS} min_encoded_pct=${MIN_ENCODED}"
     echo "cpu_mode=${CPU_MODE}"
     echo "commonworkload=$(md5sum < commonworkload | cut -d' ' -f1)"
-    [ "$LIMIT_FROM_START" = "yes" ] && echo "limit_from_start=yes (${CACHE_GB} GB from before the load, page cache emptied only before the load, no restart, no coldStartup backup/reload)"
-    return 0
+    echo "limit_from_start=${LIMIT_FROM_START} no_wait=${NO_WAIT} elect_nowait_initial_delay_min=${ELECT_NOWAIT_INITIAL_DELAY_MIN} storage_timeline_secs=${STORAGE_TIMELINE_SECS}"
 }
 RESUME_DIR=""
 SYSTEM=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --test)      TEST_MODE=yes ;;
-        --limit-from-start) LIMIT_FROM_START=yes ;;
         --resume)    [ -n "${2:-}" ] || die "usage: $0 [--test] --resume DIR"; RESUME_DIR=${2%/}; shift ;;
         --summarize) [ -d "${2:-}" ] || die "usage: $0 --summarize DIR"; analyze table "${2%/}"; exit $? ;;
         --status)    status_main "${2:-}"; exit $? ;;
@@ -1769,7 +1822,7 @@ echo $$ > "$BASE/.pid"              # for --status
 # Started in a subshell, so it is not a child of this script: the plain "wait" in
 # stop_nodes and snapshot must not wait for it. It stops by itself when this script ends.
 ( cpu_sampler $$ > /dev/null 2>&1 & echo $! > "$BASE/.cpu_sampler_pid" )
-trap 'p=$(cat "$BASE/.cpu_sampler_pid" 2> /dev/null); [ -n "$p" ] && { pkill -P "$p" 2> /dev/null; kill "$p" 2> /dev/null; }; rm -f "$BASE/.cpu_sampler_pid" "$BASE/.pid"' EXIT
+trap 'storage_timeline_stop; p=$(cat "$BASE/.cpu_sampler_pid" 2> /dev/null); [ -n "$p" ] && { pkill -P "$p" 2> /dev/null; kill "$p" 2> /dev/null; }; rm -f "$BASE/.cpu_sampler_pid" "$BASE/.pid"' EXIT
 
 for size in "${SIZES[@]}"; do
     for s in "${SYSTEMS[@]}"; do run_one "$size" "$s"; analyze table "$BASE" > /dev/null 2>&1; done

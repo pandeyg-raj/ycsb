@@ -238,6 +238,38 @@ def storage(path):
 INDEX_PARTS = ("Partitions.db", "Rows.db", "Index.db", "Summary.db")
 
 
+def ts_ends(path):
+    """first and last sample line of a sampler file -> (dict, dict), or None"""
+    if not os.path.exists(path):
+        return None
+    rows = [ln for ln in open(path) if ln.startswith("t=")]
+    if len(rows) < 2:
+        return None
+    parse = lambda ln: {k: float(v) for k, v in (x.split("=", 1) for x in ln.split() if "=" in x)
+                        if re.fullmatch(r"-?[\d.]+", v)}
+    return parse(rows[0]), parse(rows[-1])
+
+
+def ts_rows(m, tsdir, nodes):
+    """rows from the 5 s samples: disk busy %, client CPU %, Java CPU of the client"""
+    busy = []
+    for i in range(1, nodes + 1):
+        e = ts_ends(os.path.join(tsdir, f"node{i}.txt"))
+        if e and "d_ioms" in e[0] and "d_ioms" in e[1] and e[1]["t"] > e[0]["t"]:
+            busy.append(100.0 * (e[1]["d_ioms"] - e[0]["d_ioms"]) / (1000.0 * (e[1]["t"] - e[0]["t"])))
+    if len(busy) == nodes:
+        m["Disk busy % (mean of nodes)"] = sum(busy) / nodes
+        m["Disk busy % (busiest node)"] = max(busy)
+    e = ts_ends(os.path.join(tsdir, "client.txt"))
+    if e:
+        cols = ("cpu_user", "cpu_nice", "cpu_sys", "cpu_idle", "cpu_iowait", "cpu_irq", "cpu_softirq", "cpu_steal")
+        if all(c in e[0] and c in e[1] for c in cols):
+            d = {c: e[1][c] - e[0][c] for c in cols}
+            tot = sum(d.values())
+            if tot > 0:
+                m["Client (node0) CPU %"] = 100.0 * (tot - d["cpu_idle"] - d["cpu_iowait"]) / tot
+
+
 def cache_rows(m, path, label):
     disk, cached = storage(path)
     if disk.get("Data.db"):
@@ -382,6 +414,10 @@ def workload(outdir, system, name, ops, nodes):
             if v is not None:
                 m[f"SSTables per read {pct[:-1]}th pct"] = v
     cache_rows(m, f("storage"), "after")
+    ts_rows(m, f("ts"), nodes)
+    sz = re.search(r"size_(\d+)", outdir)
+    if sz and m.get("Per op: disk read bytes") is not None:
+        m["Per op: disk read bytes / object size"] = m["Per op: disk read bytes"] / int(sz[1])
 
     tm = timers(f("breakdown"))
     if not tm:
@@ -390,6 +426,17 @@ def workload(outdir, system, name, ops, nodes):
               "SStableRead", "MemtableRead"):
         if k in tm:
             m[f"{k} us"] = tm[k][0]
+    # Server time per client operation, all nodes together (average x count / operations): where it goes
+    if ops:
+        tot = {k: tm[k][0] * tm[k][1] / ops for k in ("ReadCommandReplica", "SStableRead", "MemtableRead",
+                                                       "CoordinatorReadTotal", "WriteCommandReplica") if k in tm}
+        for k, v in tot.items():
+            m[f"Per op: {k} total us"] = v
+        if all(k in tot for k in ("ReadCommandReplica", "SStableRead", "MemtableRead")):
+            m["Per op: replica read time outside SSTable/memtable reads us"] = \
+                tot["ReadCommandReplica"] - tot["SStableRead"] - tot["MemtableRead"]
+        if "ReadCommandReplica" in tm and "CoordinatorReadTotal" in tm and tm["CoordinatorReadTotal"][1]:
+            m["Replica reads per coordinator read"] = tm["ReadCommandReplica"][1] / tm["CoordinatorReadTotal"][1]
     writes = count("INSERT", "UPDATE")
     m["Writes"] = writes
     if system == "least":
@@ -496,6 +543,10 @@ def table(base):
               "Load uses CL=ALL: 3 acknowledgments for Cassandra, 5 for LEAST. It is not a fair insert test.",
               "Encoding runs in the background. Its count for one workload can include work from the one before.",
               "Per op rows: totals over all nodes divided by the workload's operations (E: scans).",
+              "Per op <timer> total us: the timer's average x count over all nodes / operations (server time per op).",
+              "Replica read time outside SSTable/memtable reads: replica time not spent reading data (queueing,",
+              "  digest work, merging, serialization, logging). Disk busy %: share of time the data disk had I/O.",
+              "Client (node0) CPU %: if near 100, the client limits the throughput, not the servers.",
               "Replica queue wait, SSTables per read and GC are from nodetool right after the workload.",
               "Raw data per workload: <w>.ts/ (5 s samples, tpstats every 60 s), <w>.nt_before/after, <w>.storage.",
               "profile/: extra B, A, C runs with Java Flight Recorder after the measured workloads (not in these tables)."]
@@ -1091,7 +1142,7 @@ samplers_start() {
     done
     rm -f "$BASE/.so_client_ts.txt"
     # node0 (the YCSB client): is the client the bottleneck?
-    ( nohup bash "$BASE/.so_sampler.sh" "$SAMPLE_SECS" "$BASE/.so_client_ts.txt" '[Y]CSB|[y]csb' - - 10.10.1.1 0 - - > /dev/null 2>&1 < /dev/null & echo $! > "$BASE/.so_client_pid" )
+    ( nohup bash "$BASE/.so_sampler.sh" "$SAMPLE_SECS" "$BASE/.so_client_ts.txt" '[s]ite.ycsb.Client' - - 10.10.1.1 0 - - > /dev/null 2>&1 < /dev/null & echo $! > "$BASE/.so_client_pid" )
 }
 
 samplers_kill() {   # the pattern has [s] so that pkill does not match its own command line

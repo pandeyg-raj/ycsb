@@ -13,7 +13,7 @@
 #   3. load (CL=ALL, no memory limit); failed inserts are retried
 #   4. LEAST only: wait until encoding is done; wait for compaction; save storage
 #   5. drain, stop, clear the page cache, start with the 32 GB limit
-#   6. read-only warmup until disk reads per operation settle
+#   6. read-only warmup: min((memory - 8 GB heap) / shard, records) reads, shard = size (cassandra) or size/3 (least)
 #   7. B -> D (latest) -> E (scan) -> A -> F (RMW) -> C, one after another with
 #      no reload, restart or compaction/encoding wait in between
 #   8. profile runs (B, A, C with Java Flight Recorder; not in the main numbers)
@@ -70,17 +70,16 @@ FIXED_RECORDS=0                     # 0 = use DB_BYTES (--test sets this)
 MEASURE_OPS=5000000                 # B, D, A, F and C
 SCAN_OPS=500000                     # E
 MAX_SCAN_LENGTH=50
-RUN_THREADS=8                       # warmup, B, D, A, F and C
+RUN_THREADS=8                       # B, D, A, F and C
 SCAN_THREADS=2                      # E only: each scan reads many rows, so use fewer threads
 DEFAULT_LOAD_THREADS=32                # Dec 3 run used 32 (8 made the 64 B loads take ~25 h each)
 WORKLOADS=(B D E A F C)
 
 # -- Warmup (same rules for both systems) ---------------------------------------
-WARMUP_FIRST=20000000               # first batch
-WARMUP_STEP=5000000                 # then batches of this size
-WARMUP_MAX=150000000                # stop the run if not settled by this many reads
-WARMUP_TOLERANCE=10                 # average of last 4 batches within this % of the 4 before ...
-WARMUP_NEAR_ZERO=200                # ... or all at or below this many disk bytes per read
+WARMUP_THREADS=32                   # warmup only (not measured); same for both systems
+WARMUP_HEAP_GB=8                    # heap inside the memory limit (Cassandra's automatic 8 GB)
+WARMUP_MIN=1000000                  # at least this many warmup reads
+WARMUP_BATCH=20000000               # warmup runs in batches of this many reads (disk bytes per read recorded per batch)
 
 # -- Extra data for explaining the results (same for both systems) --------------
 EXTRA_DATA=yes                      # samplers, nodetool before/after, storage and page-cache breakdown, profiles
@@ -720,7 +719,7 @@ check_settings() {
         n=$(( $(records_for "$size") + MEASURE_OPS ))
         [ "$n" -le "$max" ] || die "${size} B: $(records_for "$size") records + ${MEASURE_OPS} operations = ${n} is more than YCSB can count (${max}, a 32-bit int). Use a larger size or a smaller DB_BYTES"
     done
-    [ "$LOAD_TEST_RECORDS" -le "$max" ] && [ "$WARMUP_MAX" -le "$max" ] || die "LOAD_TEST_RECORDS and WARMUP_MAX must be at most ${max} (YCSB counts with a 32-bit int)"
+    [ "$LOAD_TEST_RECORDS" -le "$max" ] && [ "$WARMUP_BATCH" -le "$max" ] || die "LOAD_TEST_RECORDS and WARMUP_BATCH must be at most ${max} (YCSB counts with a 32-bit int)"
     grep -qE '^[[:space:]]*fieldcount=1[[:space:]]*$' commonworkload || die "commonworkload must have fieldcount=1"
     grep -qE '^[[:space:]]*valuepool\.file' commonworkload && die "commonworkload sets valuepool.file, so fieldlength would be ignored"
     command -v python3 > /dev/null || die "python3 missing on this node"
@@ -1244,7 +1243,7 @@ load_data() {       # threads
 warmup_batch() {    # batch number, reads -> sets DISK_PER_READ
     local p="${OUT}/warmup_$1"
     snapshot "${p}.before"
-    ycsb run -threads "$RUN_THREADS" \
+    ycsb run -threads "$WARMUP_THREADS" \
         -p operationcount="$2" -p recordcount="$RECORDS" -p fieldlength="$SIZE" -p cassandra.isEC=true \
         -p readproportion=1.0 -p updateproportion=0 -p insertproportion=0 -p scanproportion=0 -p readmodifywriteproportion=0 \
         -p requestdistribution=uniform \
@@ -1258,28 +1257,26 @@ warmup_batch() {    # batch number, reads -> sets DISK_PER_READ
     say "  warmup batch $1: $2 reads, ${DISK_PER_READ} disk bytes per read"
 }
 
+warmup_reads() {    # the user's rule: objects of one shard that fit in the page cache, at most the record count
+    local shard=$SIZE fit n
+    [ "$SYSTEM" = least ] && shard=$((SIZE / 3))
+    fit=$(( (CACHE_GB - WARMUP_HEAP_GB) * 1024 * 1024 * 1024 / shard ))
+    n=$(( fit < RECORDS ? fit : RECORDS ))
+    [ "$n" -lt "$WARMUP_MIN" ] && n=$WARMUP_MIN
+    echo "$n"
+}
+
 warmup() {
-    local total=$WARMUP_FIRST n=1 rates=()
+    local total left n=0 b shard=$SIZE
+    [ "$SYSTEM" = least ] && shard=$((SIZE / 3))
+    total=$(warmup_reads); left=$total
+    say "warmup: ${total} reads with ${WARMUP_THREADS} threads: min((${CACHE_GB}-${WARMUP_HEAP_GB}) GiB / ${shard} B shard, ${RECORDS} records)"
     echo "# batch reads disk_bytes_per_read" > "${OUT}/warmup.txt"
-    warmup_batch 1 "$WARMUP_FIRST"
-    while true; do
-        if [ $((total + WARMUP_STEP)) -gt "$WARMUP_MAX" ]; then
-            [ "$TEST_MODE" = "yes" ] && { say "WARNING: disk reads did not settle (ignored in test mode)"; return 0; }
-            die "disk reads did not settle after ${total} warmup reads (see ${OUT}/warmup.txt). No workloads were run"
-        fi
-        n=$((n + 1)); total=$((total + WARMUP_STEP))
-        warmup_batch "$n" "$WARMUP_STEP"
-        rates+=("$DISK_PER_READ")
-        [ "${#rates[@]}" -lt 8 ] && continue
-        if printf '%s\n' "${rates[@]: -8}" | awk -v tol="$WARMUP_TOLERANCE" -v zero="$WARMUP_NEAR_ZERO" '
-                {v[NR] = $1; if ($1 > max) max = $1}
-                END {for (i = 1; i <= 4; i++) {a += v[i]; b += v[i+4]}; a /= 4; b /= 4
-                     hi = (a > b ? a : b)
-                     exit !(max <= zero || (a > b ? a - b : b - a) * 100 <= tol * hi)}'; then
-            say "warmup settled after ${total} reads"
-            return 0
-        fi
+    while [ "$left" -gt 0 ]; do
+        n=$((n + 1)); b=$(( left < WARMUP_BATCH ? left : WARMUP_BATCH )); left=$((left - b))
+        warmup_batch "$n" "$b"
     done
+    say "warmup done after ${total} reads"
 }
 
 workload_args() {   # workload [ops]: sets WL_THREADS, WL_OPS and WL_ARGS (the YCSB -p options)
@@ -1507,8 +1504,7 @@ status_main() {     # [result folder]
     systems=$(sed -n 's/.* systems=\([a-z ]*\) workloads=.*/\1/p' "$b/settings.txt")
     ops=$(grep -oE '^ops=[0-9]+' "$b/settings.txt" | cut -d= -f2)
     scan_ops=$(grep -oE 'scan_ops=[0-9]+' "$b/settings.txt" | cut -d= -f2)
-    wfirst=$(grep -oE '^warmup_first=[0-9]+' "$b/settings.txt" | cut -d= -f2)
-    wstep=$(grep -oE ' step=[0-9]+' "$b/settings.txt" | cut -d= -f2)
+    wstep=$(grep -oE 'warmup_batch=[0-9]+' "$b/settings.txt" | cut -d= -f2)
 
     pid=$(cat "$b/.pid" 2> /dev/null)
     if [ -n "$pid" ] && kill -0 "$pid" 2> /dev/null && grep -qaF "$(basename "$0")" "/proc/$pid/cmdline" 2> /dev/null; then
@@ -1549,7 +1545,7 @@ status_main() {     # [result folder]
                     warmup)
                         n=$(ls "$out"/warmup_*.log 2> /dev/null | wc -l)
                         if [ "$n" -gt 0 ]; then
-                            total=$wstep; [ "$n" = 1 ] && total=$wfirst
+                            total=$wstep
                             detail="batch ${n}: $(ycsb_progress "$out/warmup_${n}.log" "$total"); disk bytes/read so far: $(awk '!/^#/{printf "%s ", $3}' "$out/warmup.txt" 2> /dev/null)"
                         fi ;;
                     "workload "*)
@@ -1583,7 +1579,7 @@ print_settings() {
     for s in "${SYSTEMS[@]}"; do use_system "$s"; echo "${s}: dir=${CASS_DIR} sha=${EXPECTED_SHA} table=${TABLE_BIN} rf=${RF}"; done
     echo "ops=${MEASURE_OPS} scan_ops=${SCAN_OPS} max_scan_length=${MAX_SCAN_LENGTH} d_distribution=latest others=uniform"
     echo "load_threads=${LOAD_THREADS} run_threads=${RUN_THREADS} scan_threads=${SCAN_THREADS} memory_gb=${CACHE_GB} load_cl=ALL run_cl=QUORUM marker_byte=on values=ycsb_random"
-    echo "warmup_first=${WARMUP_FIRST} step=${WARMUP_STEP} max=${WARMUP_MAX} tolerance_pct=${WARMUP_TOLERANCE} near_zero=${WARMUP_NEAR_ZERO}"
+    echo "warmup_rule=min((memory_gb-${WARMUP_HEAP_GB})GiB/shard,records) shard=size(cassandra),size/3(least) warmup_min=${WARMUP_MIN} warmup_threads=${WARMUP_THREADS} warmup_batch=${WARMUP_BATCH}"
     echo "max_missing_inserts_pct=${MAX_MISSING_INSERTS} min_encoded_pct=${MIN_ENCODED}"
     echo "cpu_mode=${CPU_MODE}"
     echo "extra_data=${EXTRA_DATA} sample_secs=${SAMPLE_SECS} tpstats_secs=${TPSTATS_SECS} profile_workloads=${PROFILE_WORKLOADS[*]} profile_ops=${PROFILE_OPS} jfr_settings=${JFR_SETTINGS}"
@@ -1610,7 +1606,7 @@ while [ $# -gt 0 ]; do
 done
 if [ "$TEST_MODE" = "yes" ]; then
     SIZES=(512 64); FIXED_RECORDS=10000; MEASURE_OPS=2000; SCAN_OPS=200
-    WARMUP_FIRST=2000; WARMUP_STEP=1000; WARMUP_MAX=8000
+    WARMUP_MIN=2000; WARMUP_BATCH=5000
     LOAD_TEST_RECORDS=10000
     POLL_SECS=5
     RESULT_PREFIX=result_TEST_small_objects
@@ -1647,7 +1643,7 @@ for size in "${SIZES[@]}"; do
     done
 done
 echo "Workloads: ${WORKLOADS[*]}, ${MEASURE_OPS} operations each (E: ${SCAN_OPS})"
-echo "Threads: ${LOAD_THREADS} for the load, ${RUN_THREADS} for the warmup and workloads, ${SCAN_THREADS} for E (scan)"
+echo "Threads: ${LOAD_THREADS} for the load, ${WARMUP_THREADS} for the warmup, ${RUN_THREADS} for the workloads, ${SCAN_THREADS} for E (scan)"
 echo ""
 echo "This STOPS all Cassandra processes on ${NODES[*]/#/node} and DELETES, before and after each run:"
 for s in "${SYSTEMS[@]}"; do use_system "$s"; echo "  ${CASS_DIR}/data and ${CASS_DIR}/logs"; done
